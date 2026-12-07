@@ -1,0 +1,37 @@
+{
+  "generated_at": "2026-09-15T17:14:33",
+  "generator": "tools/make_small_boards.py",
+  "params_hash": "63a008d8db14",
+  "board": {
+    "cols": 6,
+    "rows": 5,
+    "square_mm": 16.0,
+    "marker_mm": 12.5,
+    "dictionary": "DICT_5X5_100",
+    "inner_corners": 20,
+    "physical_size_mm": [
+      96.0,
+      80.0
+    ]
+  },
+  "page": {
+    "name": "mini-canvas",
+    "width_mm": 120.0,
+    "height_mm": 138.0
+  },
+  "render": {
+    "px_per_mm": 30.0,
+    "dpi": 762.0
+  },
+  "print": {
+    "paper": "A4",
+    "scale": "100% (无缩放 / 实际大小)",
+    "verify_ruler_mm": 100.0,
+    "keep_white_border_mm": 10,
+    "advise_distance": "15-35cm"
+  },
+  "files": {
+    "png": "mini_6x5_sq16_mk12p5_DICT_5X5_100.png",
+    "docx": "mini_6x5_sq16_mk12p5_DICT_5X5_100.docx"
+  }
+}
