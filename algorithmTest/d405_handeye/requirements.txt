@@ -1,0 +1,6 @@
+# Desktop app and offline verification.
+numpy>=1.26,<3
+scipy>=1.14,<2
+PyQt5>=5.15.11,<6
+opencv-contrib-python-headless==4.11.0.86
+open3d>=0.19,<0.21
