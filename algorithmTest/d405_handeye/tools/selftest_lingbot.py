@@ -204,8 +204,10 @@ def run_stub() -> int:
         check("模型输入：归一化内参 = [[fx/W …]]",
               np.allclose(call["intrinsics"][0], expect_intr, atol=1e-6),
               f"{call['intrinsics'][0].tolist()}")
-        check("resolution_level 用 config 值",
-              call["level"] == int(config.LINGBOT_RESOLUTION_LEVEL), str(call["level"]))
+        expected_level = (config.LINGBOT_JETSON_CPU_RESOLUTION_LEVEL if lingbot._is_jetson()
+                          else config.LINGBOT_RESOLUTION_LEVEL)
+        check("resolution_level 使用当前平台的 CPU 默认值",
+              call["level"] == int(expected_level), str(call["level"]))
 
         # 几何：优化云点必须落回解析平面（10° 倾斜 —— 内参错了会明显离面）
         data = lingbot.load_cloud(sample)

@@ -393,6 +393,16 @@ class StitchPanel(QWidget):
             "不勾 = 原始深度云（cloud_00.npz）。"
         )
         cloud.add_row_widgets("点云来源", self.chk_lingbot)
+        self.combo_lingbot_device = QComboBox(cloud)
+        for label, device in (("自动", "auto"), ("CPU", "cpu"), ("GPU / CUDA", "cuda")):
+            self.combo_lingbot_device.addItem(label, device)
+        default_device_index = self.combo_lingbot_device.findData(config.LINGBOT_DEVICE)
+        self.combo_lingbot_device.setCurrentIndex(max(0, default_device_index))
+        self.combo_lingbot_device.setFixedWidth(128)
+        self.combo_lingbot_device.setToolTip(
+            "LingBot 推理设备。自动模式在 Jetson 上使用 CPU，在桌面 CUDA 设备上使用 GPU。"
+            "Jetson CPU 推理使用更低的默认分辨率级别。")
+        cloud.add_row_widgets("LingBot 设备", self.combo_lingbot_device)
 
         self.spin_max_points = QSpinBox(cloud)
         self.spin_max_points.setRange(10_000, 2_000_000)
@@ -612,6 +622,7 @@ class StitchPanel(QWidget):
             "auto_zero_tool": self.chk_auto_zero.isChecked(),
             "settle_check": self.chk_settle.isChecked(),
             "reg_algorithm": self.selected_algorithm(),      # ④页「配准算法」单选
+            "lingbot_device": str(self.combo_lingbot_device.currentData() or "auto"),
         }
 
     def current_calib(self) -> str:
@@ -706,7 +717,7 @@ class StitchPanel(QWidget):
                        self.chk_live_preview, self.spin_live_ms, self.btn_new_session,
                        self.combo_session_stitch, self.btn_session_read,
                        self.btn_session_refresh, self.btn_pick_all, self.btn_pick_none,
-                       self.btn_pick_invert, self.chk_lingbot,
+                       self.btn_pick_invert, self.chk_lingbot, self.combo_lingbot_device,
                        self.chk_drag_auto_pause, self.btn_drag_start):
             widget.setEnabled(not busy)
         self.btn_capture.setEnabled(not busy)

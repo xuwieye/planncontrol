@@ -138,6 +138,14 @@ class GuiService:
             self.config=cfg;self.invalidate()
             if self.client is not None:self.client.config=cfg
 
+    def set_canfd_low_follow(self, enabled):
+        with self.guard:
+            self._idle()
+            cfg=replace(self.config,canfd_low_follow=enabled,allow_motion=False);cfg.validate()
+            if cfg==self.config:return
+            self.config=cfg;self.invalidate()
+            if self.client is not None:self.client.config=cfg
+
     def set_lookahead_s(self,value):
         """Host batching preference, not a vendor timing or servo setting."""
         with self.guard:
@@ -154,6 +162,16 @@ class GuiService:
             self.config=cfg;self.invalidate()
             if self.client is not None:self.client.config=cfg
 
+    def set_canfd_planning_options(self,*,jerk_enabled,sample_startup_geometry):
+        with self.guard:
+            self._idle()
+            cfg=replace(self.config,canfd_plan_jerk_enabled=jerk_enabled,
+                canfd_sample_startup_geometry=sample_startup_geometry,allow_motion=False)
+            cfg.validate()
+            if cfg==self.config:return
+            self.config=cfg;self.invalidate()
+            if self.client is not None:self.client.config=cfg
+
     def prepare_time_plan(self,*,jerk_deg_s3=6000.,continuous=False,expected_selection=None):
         """Explicit offline retiming. Optional read-only dynamics getters; no motion."""
         import json,time,uuid
@@ -163,7 +181,7 @@ class GuiService:
             program,digest=self._fresh();path=Path(self.path)
             phase_index=self.execution_phase_index
             scope={} if phase_index is None else {'phase_index':phase_index}
-            speed=self.config.speed_percent;client=self.client;epoch=self.stop_epoch
+            cfg=self.config;speed=cfg.speed_percent;client=self.client;epoch=self.stop_epoch
             self.run_cancel=threading.Event();self.busy=True;self.invalidate()
         try:
             if client is not None:
@@ -197,21 +215,43 @@ class GuiService:
             output=root/(time.strftime('%Y%m%d_%H%M%S_')+uuid.uuid4().hex[:8])
             cancel=lambda:self.run_cancel.is_set() or self.stop_epoch!=epoch
             if continuous:
-                if self.config.execution_mode=='canfd_stream':
+                canfd=cfg.execution_mode=='canfd_stream'
+                if canfd:
                     from .continuous_execution_plan import prepare
-                    scope['interpolate_points']=self.config.canfd_interpolate_points
+                    from .program_snapshot import ValidatedEditorBundle
+                    bundle=ValidatedEditorBundle.load(path,cancel=cancel)
+                    scope.update(interpolate_points=cfg.canfd_interpolate_points,validated_bundle=bundle)
                 else:
                     from .continuous_curve_audit import prepare
                 from .continuous_joint_plan import save
-                period=(1/self.config.canfd_frequency_hz if self.config.execution_mode=='canfd_stream' else .005)
+                period=1/cfg.canfd_frequency_hz if canfd else .005
+                effective_jerk=(None if canfd and cfg.canfd_interpolate_points and not cfg.canfd_plan_jerk_enabled
+                                else jerk_deg_s3)
+                if canfd:scope['entry_jerk_deg_s3']=jerk_deg_s3
                 plan=prepare(program,path,velocity,acceleration,speed_percent=speed,
-                    jerk_deg_s3=jerk_deg_s3,cancel=cancel,sample_period_s=period,**scope)
+                    jerk_deg_s3=effective_jerk,cancel=cancel,sample_period_s=period,**scope)
                 plan['dynamics_source']=dynamics_source
+                if canfd:
+                    from .canfd_tcp_speed import summarize
+                    from .offline_kinematics import Arm
+                    from .canfd_profile import transport_profile
+                    from .canfd_transport import high_follow_sample_plan
+                    transport=transport_profile(cfg)
+                    if transport['period_s']!=period:
+                        plan=high_follow_sample_plan(plan)
+                    plan.update(reference_frequency_hz=cfg.canfd_frequency_hz,
+                                transport_frequency_hz=transport['frequency_hz'])
+                    model=Arm(bundle.path.parent/'models/physical_model.urdf')
+                    plan['planned_tcp_speed']=summarize(plan,model,bundle.program['tool_tcp_mm_deg'],cancel)
+                    bundle.verify()
                 result=save(plan,output,cancel)
                 result.update(curve_audit=plan['curve_audit'],source_program_sha256=digest,
                     hardware_executable=False,controller_sample_period_s=plan['period_s'],
                     curve_geometry_checked=plan['curve_geometry_checked'],
                     computation_policy=plan.get('computation_policy'))
+                if canfd:
+                    result.update(planned_tcp_speed=plan['planned_tcp_speed'],plan_jerk_deg_s3=effective_jerk,
+                                  reference_frequency_hz=cfg.canfd_frequency_hz)
                 if plan.get('interpolate_points') is False:
                     result.update(interpolate_points=False,direct_dynamics=plan['direct_dynamics'])
             else:

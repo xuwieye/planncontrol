@@ -12,6 +12,7 @@ SUITES = (
     ('test_optional_path_scan.py', True),
     ('test_continuous_ik.py', True),
     ('test_registration_ik.py', True),
+    ('test_lingbot_device.py', False),
     ('test_reference_mesh_sampling.py', False),
     ('test_editor_handoff.py', True),
     ('test_contact_ik.py', True),

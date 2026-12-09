@@ -1,5 +1,3 @@
-> 历史项目记录。当前交付和页面编号见[新版操作手册](../../docs/USER_GUIDE.zh-CN.md)。
-
 # ⑤⑥点云、TCP与法兰的统一坐标
 
 ⑤手动初值 A = T_reference_from_captureBase，移动的是D405/Base源云；数采基准云和数采轨迹都保持reference坐标。ICP修正C之后，M = inverse(C @ A) 把数采基准云和轨迹一起映射到采图Base。

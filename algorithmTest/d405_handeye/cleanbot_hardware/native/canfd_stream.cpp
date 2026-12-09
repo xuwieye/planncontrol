@@ -46,8 +46,12 @@ struct Context {
     std::unique_ptr<cb_udp::restrictions::Guard> force_restrictions;
 };
 static void max_store(std::atomic<int64_t>& p,int64_t v) {p.store(std::max(p.load(),v));}
+static constexpr int64_t slow_motion_period=100000000;
 extern "C" {
 int cb_api_version() {return 4;}
+int cb_canfd_period_supported(int64_t period) {
+    return period==5000000 || period==20000000 || period==slow_motion_period;
+}
 void *cb_create() { return new Context; }
 void cb_destroy(void *p) {auto c=static_cast<Context *>(p);delete c->udp;delete c;}
 void cb_cancel(void *p) { static_cast<Context *>(p)->cancel.store(true); }
@@ -246,7 +250,10 @@ static int run_common(void *p,void *function,void *handle,const float *samples,i
            int64_t period,int64_t late,int64_t min_gap,int64_t max_gap,
            int64_t watchdog,int64_t settle_timeout,const ForceMode *force) {
     auto &c=*static_cast<Context *>(p);
-    if(!function || !handle || !samples || count<2 || (period!=5000000 && period!=20000000) ||
+    constexpr int64_t guard_poll_period=5000000;
+    const bool slow_motion=!force && period==slow_motion_period;
+    if(!function || !handle || !samples || count<2 || !cb_canfd_period_supported(period) ||
+       (force && period==slow_motion_period) ||
        late!=period/2 || min_gap!=period/2 || max_gap!=period*18/10 || watchdog<=0 || settle_timeout<=0) return 7;
     // Prefault and validate before motion. Not a hard realtime guarantee.
     for(int64_t i=0;i<count*7;++i) if(!std::isfinite(samples[i])) return 7;
@@ -288,6 +295,20 @@ static int run_common(void *p,void *function,void *handle,const float *samples,i
     int64_t origin=now_ns()+period, previous=0, tick=0,force_tick=0,endpoint_holds=0;
     c.run_origin.store(origin);
     int result=0;
+    auto wait_until=[&](int64_t wake) {
+        const timespec ts{time_t(wake/1000000000),long(wake%1000000000)};
+        int code;
+        do {code=clock_nanosleep(CLOCK_MONOTONIC,TIMER_ABSTIME,&ts,nullptr);}
+        while(code==EINTR && !c.cancel.load());
+        return code;
+    };
+    auto feedback_age=[&](int64_t now) {
+        return std::max(int64_t(0),now-(c.udp?c.udp->receipt.load():c.feedback.load()));
+    };
+    auto feedback_fault=[&](int64_t age) {
+        if(c.udp && c.udp->error.load())return 10;
+        return age>watchdog?5:0;
+    };
     for(;;++tick) {
         if(c.cancel.load()) {result=1;break;}
         int64_t due=origin+tick*period;
@@ -295,10 +316,24 @@ static int run_common(void *p,void *function,void *handle,const float *samples,i
         // thread checking the clock. A timer wakeup at the actual deadline
         // exposes the full OS wakeup jitter. Never send early or catch up.
         int64_t wake=due-1000000;
-        timespec ts{time_t(wake/1000000000),long(wake%1000000000)};
-        int wait_result;
-        do {wait_result=clock_nanosleep(CLOCK_MONOTONIC,TIMER_ABSTIME,&ts,nullptr);}
-        while(wait_result==EINTR && !c.cancel.load());
+        int wait_result=0;
+        if(slow_motion) {
+            // Keep stop and feedback checks responsive between 100ms sends.
+            // These wakeups never send, move a deadline, or fill a missed tick.
+            for(int64_t poll=now_ns()+guard_poll_period;poll<wake;poll=now_ns()+guard_poll_period) {
+                wait_result=wait_until(poll);
+                if(wait_result || c.cancel.load())break;
+                int64_t observed=now_ns(),age=feedback_age(observed);
+                if(int fault=feedback_fault(age)) {
+                    result=fault;c.failure_tick=tick;
+                    c.failure_late=observed-due;c.failure_gap=previous?observed-previous:0;
+                    c.feedback_age.store(age);max_store(c.max_feedback_age,age);
+                    break;
+                }
+            }
+            if(result)break;
+        }
+        if(!wait_result && !c.cancel.load())wait_result=wait_until(wake);
         if(!wait_result)while(now_ns()<due && !c.cancel.load()) {
 #if defined(__aarch64__)
             asm volatile("yield");
@@ -306,15 +341,14 @@ static int run_common(void *p,void *function,void *handle,const float *samples,i
         }
         if(c.cancel.load()) {result=1;break;}
         int64_t start=now_ns(), gap=previous?start-previous:0;
-        int64_t age=std::max(int64_t(0),start-(c.udp?c.udp->receipt.load():c.feedback.load()));
+        int64_t age=feedback_age(start);
         c.feedback_age.store(age);max_store(c.max_feedback_age,age);
         // Include the failure sample, not only previously accepted sends.
         max_store(c.max_late,std::max(int64_t(0),start-due));
         if(previous) {max_store(c.max_gap,gap);c.min_gap.store(std::min(c.min_gap.load(),gap));}
         auto fail=[&](int code) {result=code;c.failure_tick=tick;
             c.failure_late=start-due;c.failure_gap=gap;};
-        if(c.udp && c.udp->error.load()){fail(10);break;}
-        if(age>watchdog) {fail(5);break;}
+        if(int fault=feedback_fault(age)) {fail(fault);break;}
         if(force && c.force_monitor_watchdog.load()>0 &&
            start-c.feedback.load()>c.force_monitor_watchdog.load()) {fail(12);break;}
         if(start-due>late || wait_result) {fail(2);break;}
@@ -333,7 +367,7 @@ static int run_common(void *p,void *function,void *handle,const float *samples,i
         if(sample_tick>=count && endpoint_holds*period>settle_timeout) {result=6;break;}
         CanfdMode mode{};
         mode.joint=reinterpret_cast<float (*)[7]>(const_cast<float *>(samples+std::min(sample_tick,count-1)*7));
-        // Official high-follow requires <=10ms. 20ms MUST use low-follow.
+        // Official high-follow requires <=10ms. 20ms and 100ms use low-follow.
         mode.follow=period==5000000;
         // Cancellation is latched; it is never reset by cb_run.
         if(c.cancel.load()) {result=1;break;}

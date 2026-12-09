@@ -1,6 +1,7 @@
 """Presentation-only simplification. All existing service/client motion checks remain in force."""
 from PyQt5 import QtCore,QtWidgets
 import math
+from cleanbot_hardware.canfd_profile import MOTION_FREQUENCIES_HZ, transport_profile
 
 
 class _ViewerDialog(QtWidgets.QDialog):
@@ -39,6 +40,7 @@ class CompactExecution(QtWidgets.QWidget):
         self.panel=panel;self.window=w=panel.window
         self._setting_confirmation=False;self._request_blocked=False;self.direct_mode=True
         self.viewer_dialog=None
+        self._canfd_speed_preview=None
         layout=QtWidgets.QVBoxLayout(self);layout.setContentsMargins(0,0,0,0)
         files=QtWidgets.QHBoxLayout()
         files.addWidget(QtWidgets.QLabel('轨迹'));files.addWidget(w.path,1);files.addWidget(w.import_btn)
@@ -62,6 +64,14 @@ class CompactExecution(QtWidgets.QWidget):
         self.requested_speed.setValue(w.speed.value());speeds.addWidget(self.requested_speed)
         self.speed_status=QtWidgets.QLabel();self.speed_status.setWordWrap(True);speeds.addWidget(self.speed_status,1)
         layout.addLayout(speeds)
+        tcp_speeds=QtWidgets.QHBoxLayout()
+        self.planned_tcp_speed=QtWidgets.QLabel();self.planned_tcp_speed.setWordWrap(True)
+        self.actual_tcp_speed=QtWidgets.QLabel()
+        self.actual_tcp_speed.setMinimumWidth(self.actual_tcp_speed.fontMetrics().horizontalAdvance('TCP 实际估算  0000.0 mm/s'))
+        self.actual_tcp_speed.setToolTip('最近的真机关节角与关节速度，经绑定的机械臂模型和刷头 TCP 换算。反馈过期或执行结束时清空。')
+        self.show_actual_tcp_speed('')
+        tcp_speeds.addWidget(self.planned_tcp_speed,1);tcp_speeds.addWidget(self.actual_tcp_speed)
+        layout.addLayout(tcp_speeds)
         self.requested_speed.setToolTip('直接采用此值作为API v（1–100）。改速清除本次确认；点击执行时后台重新检查。不修改控制器额定参数或示教器全局倍率。')
         modes=QtWidgets.QHBoxLayout();layout.addLayout(modes)
         modes.addWidget(QtWidgets.QLabel('执行方式'))
@@ -90,17 +100,17 @@ class CompactExecution(QtWidgets.QWidget):
         self.motion_mode.setToolTip('整段连续：一次预载全部目标，首点为进场停靠，其余中间点交融，整条末点停止；无64点批次停车。分批连接保留旧的批末停稳方式。目标和顺序不改；急转弯或关节分支跳变仍可能减速。')
         self.motion_mode.currentIndexChanged.connect(self.mode_changed)
         frequency_row=QtWidgets.QHBoxLayout();layout.addLayout(frequency_row)
-        frequency_row.addWidget(QtWidgets.QLabel('CANFD 发送频率'))
+        frequency_row.addWidget(QtWidgets.QLabel('CANFD 规划频率'))
         self.canfd_frequency=QtWidgets.QComboBox()
-        self.canfd_frequency.addItem('50 Hz / 20 ms · 低跟随',50)
-        self.canfd_frequency.addItem('200 Hz / 5 ms · 高跟随',200)
+        for hz in MOTION_FREQUENCIES_HZ:
+            self.canfd_frequency.addItem(f'{hz} Hz / {1000//hz} ms',hz)
         try:
             hz=self.execution_preferences.value('execution/canfd_frequency_hz',w.service.config.canfd_frequency_hz,type=int)
-            if hz not in (50,200):hz=200
+            if hz not in MOTION_FREQUENCIES_HZ:hz=200
         except (TypeError,ValueError):hz=200
         w.service.set_canfd_frequency(hz)
         self.canfd_frequency.setCurrentIndex(self.canfd_frequency.findData(hz))
-        self.canfd_frequency.setToolTip('官方高跟随要求周期≤10ms，所以50Hz使用低跟随，可能产生明显滞后。按所选周期重新生成插值时间规划，不读写计划或检查缓存；不扫描内部曲线的几何碰撞。频率不是运动速度，真实跟踪仍需验证。修改自动保存并清除本次确认，不发送设备指令。')
+        self.canfd_frequency.setToolTip('所选频率确定时间规划网格。开启插值时默认保持200 Hz高跟随发送，可勾选按所选频率实际发送。关掉插值后，每个周期只发一个原始点。')
         frequency_row.addWidget(self.canfd_frequency)
         self.canfd_interpolation=QtWidgets.QCheckBox('CANFD 点间插值')
         enabled=self.execution_preferences.value('execution/canfd_interpolate_points',
@@ -111,6 +121,14 @@ class CompactExecution(QtWidgets.QWidget):
             '任一点超过速度、加速度或jerk限制时整次拒绝下发。进场仍独立规划和检查。')
         self.canfd_interpolation.toggled.connect(self.interpolation_changed)
         frequency_row.addWidget(self.canfd_interpolation)
+        self.canfd_low_follow=QtWidgets.QCheckBox('按所选频率实际发送（低跟随）')
+        low_follow=self.execution_preferences.value('execution/canfd_low_follow',
+            w.service.config.canfd_low_follow,type=bool)
+        w.service.set_canfd_low_follow(low_follow)
+        self.canfd_low_follow.setChecked(low_follow)
+        self.canfd_low_follow.setToolTip('仅用于开启插值的10 / 50 Hz档。默认以200 Hz高跟随重采样同一条曲线，保留规划时长和原关节目标。勾选后实际以10 / 50 Hz低跟随发送，仍可能因跟踪偏差停止。')
+        self.canfd_low_follow.toggled.connect(self.low_follow_changed)
+        frequency_row.addWidget(self.canfd_low_follow)
         self.frequency_note=QtWidgets.QLabel();self.frequency_note.setWordWrap(True)
         frequency_row.addWidget(self.frequency_note,1)
         self.canfd_frequency.currentIndexChanged.connect(self.frequency_changed)
@@ -130,7 +148,12 @@ class CompactExecution(QtWidgets.QWidget):
         timing=QtWidgets.QHBoxLayout();layout.addLayout(timing)
         self.time_plan_btn=QtWidgets.QPushButton('只改时间规划 / 保存（不运动）')
         timing.addWidget(self.time_plan_btn)
-        timing.addWidget(QtWidgets.QLabel('规划jerk（deg/s³）'))
+        self.plan_jerk_enabled=QtWidgets.QCheckBox('限制轨迹 jerk')
+        self.plan_jerk_enabled.setChecked(w.service.config.canfd_plan_jerk_enabled)
+        self.plan_jerk_enabled.setToolTip('仅用于普通 CANFD 点间插值。关闭后轨迹仍限制关节速度和加速度，进场仍使用下方 jerk 上限。')
+        self.plan_jerk_enabled.toggled.connect(self.canfd_planning_options_changed)
+        timing.addWidget(self.plan_jerk_enabled)
+        timing.addWidget(QtWidgets.QLabel('规划 jerk（°/s³）'))
         self.plan_jerk=QtWidgets.QDoubleSpinBox();self.plan_jerk.setDecimals(1)
         self.plan_jerk.setRange(.1,1000000);self.plan_jerk.setValue(6000.)
         try:
@@ -139,7 +162,7 @@ class CompactExecution(QtWidgets.QWidget):
         except (TypeError,ValueError):jerk=6000.
         w.service.set_plan_jerk(jerk);self.plan_jerk.setValue(jerk)
         self.plan_jerk.valueChanged.connect(self.jerk_changed)
-        self.plan_jerk.setToolTip('用户规划值，不是实测额定jerk。示教式连续采用共享切向的五次C2曲线；中间点不强制全轴停车，反向轴会减速到0。旧时间规划仍每点停车。')
+        self.plan_jerk.setToolTip('关节加速度的变化率。普通 CANFD 的有效限制等于此值 × 轨迹速度百分比。提高上限只会缩短受 jerk 限制的点间时间。')
         timing.addWidget(self.plan_jerk)
         self.timing_note=QtWidgets.QLabel('保留关节目标；单独导出时间文件，不改变当前执行方式。')
         self.timing_note.setWordWrap(True);timing.addWidget(self.timing_note,1)
@@ -157,6 +180,11 @@ class CompactExecution(QtWidgets.QWidget):
         layout.addLayout(review_row)
         self.prepare_btn.hide()
         self.skip_sampled_path.hide()
+        self.sample_canfd_startup_geometry=QtWidgets.QCheckBox('⑧启动时采样检查进场和原始点直发路径')
+        self.sample_canfd_startup_geometry.setChecked(w.service.config.canfd_sample_startup_geometry)
+        self.sample_canfd_startup_geometry.setToolTip('关闭后，跳过进场中间几何和原始点直发连线的采样。进场端点、奇异位、窗口内设备和轨迹确认、关节限位及直发动态验算继续生效。')
+        self.sample_canfd_startup_geometry.toggled.connect(self.canfd_planning_options_changed)
+        layout.addWidget(self.sample_canfd_startup_geometry)
         self.confirm=QtWidgets.QCheckBox('确认本次运动：已核对设备反馈、进场及完整路径净空，实体急停可触达。')
         layout.addWidget(self.confirm)
         actions=QtWidgets.QHBoxLayout();actions.addWidget(w.execute_btn,1);actions.addWidget(w.stop_btn,1)
@@ -181,6 +209,7 @@ class CompactExecution(QtWidgets.QWidget):
         self.viewer_layout=QtWidgets.QVBoxLayout(self.viewer_slot);self.viewer_layout.setContentsMargins(0,0,0,0)
         self.viewer_slot.setSizePolicy(QtWidgets.QSizePolicy.Expanding,QtWidgets.QSizePolicy.Expanding)
         self.live_view=LiveRobotView(panel.data_root,w.service.settings,self.viewer_slot)
+        self.live_view.tcp_speed_changed.connect(self.show_actual_tcp_speed)
         self.viewer_layout.addWidget(self.live_view,1);layout.addWidget(self.viewer_slot,1)
         self.live_view.detach_requested.connect(self.detach_view)
         self.detached_note=QtWidgets.QPushButton('三维窗口已独立显示；点击返回⑧内嵌',self.viewer_slot)
@@ -271,6 +300,21 @@ class CompactExecution(QtWidgets.QWidget):
             self.plan_jerk.blockSignals(old);w.failure('规划jerk',str(error))
         w.update_buttons()
 
+    def canfd_planning_options_changed(self,*_):
+        w=self.window
+        try:
+            if self.panel.owns_controller:raise ValueError('任务未结束，不能改变 CANFD 检查或规划设置')
+            w.service.set_canfd_planning_options(jerk_enabled=self.plan_jerk_enabled.isChecked(),
+                sample_startup_geometry=self.sample_canfd_startup_geometry.isChecked())
+            w.invalidate()
+        except Exception as error:
+            cfg=w.service.config
+            with QtCore.QSignalBlocker(self.plan_jerk_enabled),QtCore.QSignalBlocker(self.sample_canfd_startup_geometry):
+                self.plan_jerk_enabled.setChecked(cfg.canfd_plan_jerk_enabled)
+                self.sample_canfd_startup_geometry.setChecked(cfg.canfd_sample_startup_geometry)
+            w.failure('CANFD规划设置',str(error))
+        w.update_buttons()
+
     def frequency_changed(self,*unused):
         w=self.window
         try:
@@ -298,6 +342,19 @@ class CompactExecution(QtWidgets.QWidget):
             with QtCore.QSignalBlocker(self.canfd_interpolation):
                 self.canfd_interpolation.setChecked(w.service.config.canfd_interpolate_points)
             w.failure('CANFD点间插值',str(error))
+        w.update_buttons()
+
+    def low_follow_changed(self,enabled):
+        w=self.window
+        try:
+            if self.panel.owns_controller:raise ValueError('任务未结束，不能改变CANFD发送频率')
+            w.service.set_canfd_low_follow(enabled);w.invalidate()
+            self.execution_preferences.setValue('execution/canfd_low_follow',enabled)
+            self.execution_preferences.sync()
+        except Exception as error:
+            with QtCore.QSignalBlocker(self.canfd_low_follow):
+                self.canfd_low_follow.setChecked(w.service.config.canfd_low_follow)
+            w.failure('CANFD发送方式',str(error))
         w.update_buttons()
 
     def confirm_changed(self,checked):
@@ -357,10 +414,36 @@ class CompactExecution(QtWidgets.QWidget):
         try:
             w.configure();w.invalidate();jerk=self.plan_jerk.value()
             continuous=w.service.config.execution_mode in ('teach_replay','canfd_stream')
+            if w.service.config.execution_mode=='canfd_stream':
+                self._canfd_speed_preview=None
             selection=w.service.execution_selection
             w.submit('连续曲线规划' if continuous else '时间规划',
                 lambda:w.service.prepare_time_plan(jerk_deg_s3=jerk,continuous=continuous,expected_selection=selection))
         except Exception as error:w.failure('时间规划',str(error))
+
+    def show_canfd_speed_preview(self, data):
+        self._canfd_speed_preview=data
+        self.sync()
+
+    def show_actual_tcp_speed(self, text):
+        self.actual_tcp_speed.setText('TCP 实际估算  '+(text or '— mm/s'))
+
+    def _canfd_speed_text(self, request, hz, send_hz, interpolate):
+        service=self.window.service
+        data=self._canfd_speed_preview
+        jerk=(self.plan_jerk.value() if not interpolate or service.config.canfd_plan_jerk_enabled else None)
+        if (not data or data['source_program_sha256']!=service.digest
+                or data.get('phase_index')!=service.execution_phase_index
+                or data['plan_jerk_deg_s3']!=jerk):
+            return 'TCP 规划 — mm/s（预计算或执行规划后显示）'
+        speed=data['planned_tcp_speed']
+        if ((speed['speed_percent'],data['reference_frequency_hz'],speed['frequency_hz'],speed['interpolate_points'])
+                != (request,hz,send_hz,interpolate)):
+            return 'TCP 规划 — mm/s（请按当前设置重新规划）'
+        if speed['mean_mm_s'] is None:
+            return 'TCP 规划 — mm/s（当前范围只有一个目标）'
+        return (f'TCP 规划平均 {speed["mean_mm_s"]:.2f} mm/s，最高周期均速 '
+                f'{speed["max_period_average_mm_s"]:.2f} mm/s。')
 
     def sync_confirmation(self,*_):
         if self._setting_confirmation:return
@@ -442,18 +525,35 @@ class CompactExecution(QtWidgets.QWidget):
         self.motion_mode.setEnabled(idle and not w.service.busy)
         streaming=w.service.config.execution_mode=='canfd_stream'
         interpolating=w.service.config.canfd_interpolate_points
+        sample_geometry=w.service.config.canfd_sample_startup_geometry
+        self.plan_jerk_enabled.setVisible(streaming and interpolating)
+        self.plan_jerk_enabled.setEnabled(idle and not w.service.busy)
+        self.sample_canfd_startup_geometry.setVisible(streaming)
+        self.sample_canfd_startup_geometry.setEnabled(idle and not w.service.busy)
         hz=w.service.config.canfd_frequency_hz;ms=1000//hz
-        follow_name='高跟随' if hz==200 else '低跟随'
+        transport=transport_profile(w.service.config)
+        send_hz=transport['frequency_hz'];send_ms=1000//send_hz
+        follow_name=transport['follow_name']
+        self.planned_tcp_speed.setVisible(streaming)
+        self.actual_tcp_speed.setVisible(streaming)
+        if streaming:
+            self.planned_tcp_speed.setText(self._canfd_speed_text(request,hz,send_hz,interpolating))
         self.canfd_frequency.setEnabled(idle and not w.service.busy and streaming)
         self.canfd_interpolation.setEnabled(idle and not w.service.busy and streaming)
-        self.frequency_note.setText(f'{hz}Hz，每{ms}ms发1点，{follow_name}；运动速度由上方百分比决定。'+
-            ('低跟随可能滞后并触发跟踪偏差停止。' if hz==50 else ''))
+        self.canfd_low_follow.setEnabled(idle and not w.service.busy and streaming and interpolating and hz!=200)
+        self.canfd_low_follow.setVisible(streaming and interpolating and hz!=200)
+        self.frequency_note.setText(f'规划 {hz} Hz，实际发送 {send_hz} Hz（{follow_name}）。'+
+            ('低跟随可能滞后并触发跟踪偏差停止。' if not transport['follow'] else ''))
         teaching=w.service.config.execution_mode in ('teach_replay','canfd_stream')
         whole=w.service.config.execution_mode in ('controller_program','teach_replay')
         if whole and ready and program:
             self.speed_status.setText((f'时间规划比例={request}%；控制器复现倍率100%，比例只应用一次。' if teaching else
                 f'程序运行倍率={request}%；路点速度100%，所选倍率仅应用一次。'))
-        self.requested_speed.setToolTip('整段连续使用程序运行倍率1–100%，程序内节点速度100%；其余方式使用官方MoveJ的API v。改值取消本次确认，不会改速运动或发送设备指令。')
+        self.requested_speed.setToolTip(
+            'CANFD插值按比例缩放各轴速度、加速度和jerk上限。直发按固定周期，并以该比例检查上限。'
+            'TCP参考速度来自绑定模型的正解计算。' if streaming else
+            '整段连续使用程序运行倍率1–100%，程序内节点速度100%；其余方式使用相应执行接口的速度比例。'
+            '改值取消本次确认，不发送设备指令。')
         continuous=w.service.config.execution_mode in ('connected_exact','controller_program')
         blend=w.service.config.blend_percent
         self.blend_percent.setEnabled(idle and not w.service.busy and continuous and not teaching)
@@ -468,31 +568,36 @@ class CompactExecution(QtWidgets.QWidget):
         if teaching:
             self.motion_note.setText('共享切向五次C2曲线，5ms整段复现；全部原目标保留，首末停稳；不使用MoveJ交融r。')
             self.lookahead_note.setText('先完整规划、检查新曲线并预载控制器；主机不做5ms实时发点，准备完成后才运动。')
-        if streaming:
+        if streaming and ready:
             if interpolating:
-                self.speed_status.setText(f'时间规划比例={request}%；原生内核{hz} Hz透传，比例只应用一次。')
-                self.motion_note.setText(f'五次C2曲线 → 原生{ms}ms绝对定时 → 官方CANFD{follow_name}；原关节目标/顺序保留，末点停稳。')
-                self.lookahead_note.setText('每次重新生成插值和时间规划，不读写缓存、不逐样本检查内部曲线；执行保留实际起点进场检查。导出仅供查看。')
+                jerk_text=(f'轨迹 jerk 上限 {self.plan_jerk.value()*request/100:g} °/s³。'
+                           if w.service.config.canfd_plan_jerk_enabled else '轨迹 jerk 上限已关闭。')
+                self.speed_status.setText(f'关节时间规划 {request}%。'+jerk_text)
+                self.motion_note.setText(f'五次C2曲线按{ms}ms规划 → 每{send_ms}ms发送 → CANFD{follow_name}。原关节目标保留，末点停稳。')
+                self.lookahead_note.setText('每次重新规划，不读写缓存、不逐样本检查内部曲线。'+
+                    ('启动时采样检查实际姿态到首点。' if sample_geometry else '进场几何仅查两端。'))
             else:
-                self.speed_status.setText(f'直发按{request}%核对关节动态上限；原始点周期固定为{ms} ms。')
+                self.speed_status.setText(f'直发按 {request}%核对关节动态上限，每 {ms} ms 发一个原始点。')
                 self.motion_note.setText(f'原始关节点 → 每{ms}ms一个 → 官方CANFD{follow_name}；首点前仍单独规划进场，末点停稳。')
-                self.lookahead_note.setText('执行前检查关节动态上限、进场和原目标间路径。任一项未通过，整次不下发。')
+                self.lookahead_note.setText('执行前检查直发动态上限。'+('采样检查进场和原目标间路径。' if sample_geometry
+                    else '进场几何仅查两端，原目标间路径不做采样。'))
         self.time_plan_btn.setText(('预计算插值 / 保存结果（不运动）' if interpolating else
             '检查原始点直发条件（不运动）') if streaming else
             '连续曲线规划 / 导出（不运动）' if teaching else '只改时间规划 / 保存（不运动）')
-        self.timing_note.setText(('保存纯计算结果；未检查新曲线的关节范围、自碰撞、工具或限制点。' if interpolating else
-            '离线核对原目标的速度、加速度和jerk；进场和模型路径在执行前检查。') if streaming else
+        self.timing_note.setText(('TCP 参考速度含所选范围内的段间过渡，不含进场和停稳等待。最高值为同一发送周期的均速。' if interpolating else
+            '显示原目标间 TCP 参考速度并核对关节动态上限。') if streaming else
             '保留关节目标；单独导出时间文件，不改变当前执行方式。')
         self.live_view.motion_note.setText((f'{"整段连续" if whole else "分批连接"} r={blend}%：黄色点是文件目标，未逐点实测验收；绿色仅为反馈验证的终点。'+
             ('非零交融可能略过黄色点。' if blend else '')) if continuous else '')
         self.live_view.motion_note.setVisible(continuous)
         self.confirm.setText('确认本次运动：已核对设备反馈、进场及完整路径净空，实体急停可触达。'+
+            ('本次启动几何采样已关闭。' if streaming and not sample_geometry else '')+
             ('普通执行的非零交融允许略过中间点。' if continuous and blend else ''))
         if teaching:
             self.live_view.motion_note.setText('示教式连续：黄色为原目标，曲线重新采样检查；实际跟踪由真机反馈显示，未逐点认证物理到达。')
             self.live_view.motion_note.show()
         if streaming:
-            self.live_view.motion_note.setText(f'CANFD {hz} Hz · {follow_name}：黄色为原目标，机械臂模型来自实际UDP反馈；周期异常或反馈超时停止，不自动续发。')
+            self.live_view.motion_note.setText(f'CANFD 实际发送 {send_hz} Hz · {follow_name}：黄色为原目标，机械臂模型来自实际UDP反馈；周期异常或反馈超时停止，不自动续发。')
         self.parameters.setText(f'共享①连接 · TCP {tcp[:3]} mm / {tcp[3:]}° · '
             f'刷杆Ø{g["shaft_diameter"]:g} / 刷头Ø{g["head_diameter"]:g} / 总长{g["total_length"]:g} mm\n'+
             (f'文件记录的生成站位 ΔX/ΔY/Δyaw={program["base_xyyaw_mm_deg"]}（mm/°）；不在⑧二次补偿，须现场核对。' if program else

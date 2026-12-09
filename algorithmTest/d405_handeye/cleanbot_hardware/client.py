@@ -63,7 +63,10 @@ class HardwareConfig:
     execution_mode:str='stop_at_points'
     canfd_frequency_hz:int=200
     canfd_interpolate_points:bool=True
+    canfd_low_follow:bool=False
     plan_jerk_deg_s3:float=6000.
+    canfd_plan_jerk_enabled:bool=True
+    canfd_sample_startup_geometry:bool=True
     blend_percent:int=0
     lookahead_s:float=0.
 
@@ -78,6 +81,9 @@ class HardwareConfig:
         try:profile(self.canfd_frequency_hz)
         except ValueError as error:raise RobotError(str(error)) from error
         if type(self.canfd_interpolate_points) is not bool:raise RobotError('CANFD点间插值设置须为布尔值')
+        if type(self.canfd_low_follow) is not bool:raise RobotError('CANFD实际低频发送设置须为布尔值')
+        if type(self.canfd_plan_jerk_enabled) is not bool:raise RobotError('CANFD轨迹jerk限制设置须为布尔值')
+        if type(self.canfd_sample_startup_geometry) is not bool:raise RobotError('CANFD启动碰撞采样设置须为布尔值')
         if type(self.plan_jerk_deg_s3) not in (int,float) or not math.isfinite(self.plan_jerk_deg_s3) or not .1<=self.plan_jerk_deg_s3<=1e6:raise RobotError('Invalid planning jerk')
         if type(self.blend_percent) is not int or not 0<=self.blend_percent<=100:
             raise RobotError('官方交融参数 r 必须为0～100的整数百分比系数（不是毫米）')

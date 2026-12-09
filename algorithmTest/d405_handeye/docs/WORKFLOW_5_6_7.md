@@ -1,5 +1,3 @@
-> 历史项目记录。当前交付和页面编号见[新版操作手册](../../docs/USER_GUIDE.zh-CN.md)。
-
 # D405 标定工作流：⑤配准、⑥轨迹编辑保存、⑦真机执行
 
 更新：2026-10-23。所有新页面启动时不连接、不上电、不运动。代码更新后须关闭旧窗口，再使用原脚本启动。
@@ -14,7 +12,7 @@
 官方参数参考：https://develop.realman-robotics.com/robot/apipython/classes/movePlan/
 
 ```bash
-python d405_handeye/main.py
+bash /mnt/data/xwy/cleanBot/scripts/start_handeye_d405.sh
 ```
 
 ## 一、实际坐标链，不要重复加高度或TCP

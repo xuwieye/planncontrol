@@ -1,8 +1,8 @@
 """CANFD command preparation, with separate approach and direct-target checks.
 
 Every request is recomputed without persistent or process-local caches.
-Current-to-first entry is checked separately at execution; never mark the full
-curve geometry passed. Explicit exports are records, never computation inputs.
+Execution checks the known approach endpoints, with separate interior sampling
+by default. Explicit exports are records, never computation inputs.
 """
 import copy
 from pathlib import Path
@@ -50,6 +50,7 @@ def _with_entry(internal,entry_joint_deg,velocity,acceleration,options):
         knot['tick']+=shift;knot['time_s']=knot['tick']*period
     plan['knots'].insert(0,entry['knots'][0]);plan['edges'].insert(0,edge)
     plan['entry_joint_deg']=list(entry_joint_deg)
+    plan['entry_derivative_limits']=entry['derivative_limits']
     plan['tangent_scale'].insert(0,1.)
     plan['duration_s']=plan['knots'][-1]['time_s'];plan['sample_count']+=shift
     if plan.get('interpolate_points', True):
@@ -77,8 +78,7 @@ def _model_backend(plan,program,path,report,cancel,backend_factory):
     return backend_factory(path.parent/'models',report['settings'],cancel,**options), 'point_cloud_scene' in options
 
 
-def _check_entry(plan,program,path,report,cancel,progress,backend_factory):
-    from .continuous_curve_audit import audit
+def _check_entry(plan,program,path,report,cancel,progress,backend_factory,*,sample_geometry):
     backend,point_cloud_checked=_model_backend(plan,program,path,report,cancel,backend_factory)
     control=np.asarray(plan['edges'][0]['control_deg'])
     start,goal=control[[0,-1]]
@@ -100,12 +100,28 @@ def _check_entry(plan,program,path,report,cancel,progress,backend_factory):
                 singular.check_state(original.algo,q,numerical_tolerance=.00075)
                 original.check_state(q)
         backend=GuardedEntry()
+    if not sample_geometry:
+        for name,q in (('实际姿态',start),('轨迹首点',goal)):
+            _cancel(cancel)
+            try:
+                backend.check_state(q.astype(np.float32).astype(float))
+            except ValueError as error:
+                failure=RobotError(f'实际姿态→首点进场端点检查失败（{name}）：{error}；未下发运动')
+                failure.check_detail=getattr(error,'check_detail',None)
+                raise failure from error
+        return dict(status='endpoints_only_operator_disabled',passed=True,
+            scope='actual_and_first_endpoints',sampled_geometry_checked=False,
+            checked_endpoints=2,checked_curve_samples=0,internal_curve_checked=False,
+            point_cloud_checked=point_cloud_checked,continuous_collision_proof=False,
+            official_backend=backend_factory is None,restrictions_configured=plan['restrictions_configured'])
+
+    from .continuous_curve_audit import audit
     # Only this independent actual->first curve is passed to the geometry audit.
     result=audit({'edges':[plan['edges'][0]]},backend,cancel,progress,
         exact_joint_chords=linear_entry)
     if not result['passed']:
         raise RobotError('实际姿态→首点进场曲线检查失败：'+result['reason']+'；未下发运动')
-    return dict(result,scope='actual_to_first_only',internal_curve_checked=False,
+    return dict(result,scope='actual_to_first_only',sampled_geometry_checked=True,internal_curve_checked=False,
         point_cloud_checked=point_cloud_checked,
         official_backend=backend_factory is None,restrictions_configured=plan['restrictions_configured'],
         sampling='uniform_joint_chord_float32' if linear_entry else 'quintic')
@@ -113,7 +129,8 @@ def _check_entry(plan,program,path,report,cancel,progress,backend_factory):
 
 def prepare(program,path,velocity,acceleration,*,speed_percent=100,jerk_deg_s3=6000.,
             sample_period_s=.005,entry_joint_deg=None,cancel=None,progress=None,
-            entry_backend_factory=None,phase_index=None,interpolate_points=True,validated_bundle=None):
+            entry_backend_factory=None,phase_index=None,interpolate_points=True,validated_bundle=None,
+            sample_startup_geometry=True,entry_jerk_deg_s3=6000.):
     """Build fresh CANFD samples. Direct targets must fit the fixed tick grid."""
     from .program_snapshot import ValidatedEditorBundle
     _cancel(cancel);path=Path(path).resolve()
@@ -126,6 +143,7 @@ def prepare(program,path,velocity,acceleration,*,speed_percent=100,jerk_deg_s3=6
     validated_bundle.verify(program=program,path=path)
     digest=validated_bundle.digest
     if type(interpolate_points) is not bool:raise RobotError('CANFD点间插值设置须为布尔值')
+    if type(sample_startup_geometry) is not bool:raise RobotError('CANFD启动几何采样设置须为布尔值')
     report=validated_bundle.report
     options=dict(speed_percent=speed_percent,jerk_deg_s3=jerk_deg_s3,
         sample_period_s=sample_period_s,cancel=cancel)
@@ -133,15 +151,21 @@ def prepare(program,path,velocity,acceleration,*,speed_percent=100,jerk_deg_s3=6
     internal=(_internal(motion_program,velocity,acceleration,options) if interpolate_points else
         build_direct(motion_program,velocity,acceleration,**options))
     _cancel(cancel)
-    plan=copy.deepcopy(internal) if entry_joint_deg is None else _with_entry(
-        internal,entry_joint_deg,velocity,acceleration,options)
+    if entry_joint_deg is None:
+        plan=copy.deepcopy(internal)
+    else:
+        entry_options=options
+        if jerk_deg_s3 is None:
+            if entry_jerk_deg_s3 is None:raise RobotError('CANFD实际进场必须设置有限的jerk上限')
+            entry_options=dict(options,jerk_deg_s3=entry_jerk_deg_s3)
+        plan=_with_entry(internal,entry_joint_deg,velocity,acceleration,entry_options)
     _geometry_not_checked(plan)
     plan.update(interpolate_points=interpolate_points,source_program=str(path),source_program_sha256=digest,hardware_executable=False,
         restriction_config=copy.deepcopy(program.get('restriction_config')),
         restrictions_configured=program.get('restriction_config') is not None,
         computation_policy=dict(mode='recompute_every_request',persistent_cache_read=False,
             persistent_cache_write=False,process_cache_used=False),
-        entry_curve_audit=None)
+        entry_curve_audit=None,sample_startup_geometry=sample_startup_geometry)
     if phase_index is not None:
         plan.update(phase_index=phase_index,phase_name=motion_program['phases'][0]['name'])
     if interpolate_points:
@@ -154,21 +178,27 @@ def prepare(program,path,velocity,acceleration,*,speed_percent=100,jerk_deg_s3=6
             raise RobotError(f'关闭CANFD点间插值后，原始点不满足 {1/sample_period_s:g} Hz 直发条件：'
                              f'{error}；未下发运动') from error
     if entry_joint_deg is not None:
-        plan['entry_curve_audit']=_check_entry(plan,program,path,report,cancel,progress,entry_backend_factory)
+        plan['entry_curve_audit']=_check_entry(plan,program,path,report,cancel,progress,entry_backend_factory,
+            sample_geometry=sample_startup_geometry)
     if 'continuous_validation' in report:
         from . import rxr75_singularity as singular
         try:plan['nominal_singularity_audit']=singular.check_plan(internal,singular.offline_algo(),cancel)
         except ValueError as error:raise RobotError('当前规划曲线奇异检查未通过：'+str(error)) from error
     if not interpolate_points and entry_joint_deg is not None:
-        from .continuous_curve_audit import audit
-        backend,point_cloud_checked=_model_backend(plan,program,path,report,cancel,entry_backend_factory)
-        result=audit(internal,backend,cancel,progress)
-        if not result['passed']:
-            knot=internal['knots'][result['failed_edge']+1]
-            raise RobotError(f'CANFD原始点直发路径检查失败：{knot["phase"]} 第 {knot["index"]+1} 点入边；'
-                             f'{result["reason"]}；未下发运动')
-        plan['direct_path_audit']=dict(result,scope='original_targets_and_sampled_joint_chords',
-            point_cloud_checked=point_cloud_checked)
+        if sample_startup_geometry:
+            from .continuous_curve_audit import audit
+            backend,point_cloud_checked=_model_backend(plan,program,path,report,cancel,entry_backend_factory)
+            result=audit(internal,backend,cancel,progress)
+            if not result['passed']:
+                knot=internal['knots'][result['failed_edge']+1]
+                raise RobotError(f'CANFD原始点直发路径检查失败：{knot["phase"]} 第 {knot["index"]+1} 点入边；'
+                                 f'{result["reason"]}；未下发运动')
+            plan['direct_path_audit']=dict(result,scope='original_targets_and_sampled_joint_chords',
+                point_cloud_checked=point_cloud_checked,sampled_geometry_checked=True)
+        else:
+            plan['direct_path_audit']=dict(status='operator_disabled',passed=False,
+                scope='original_targets_and_sampled_joint_chords',sampled_geometry_checked=False,
+                checked_curve_samples=0,point_cloud_checked=False,continuous_collision_proof=False)
     _cancel(cancel)
     validated_bundle.verify()
     return plan
