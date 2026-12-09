@@ -38,8 +38,8 @@ def tracking_failure_text(error,summary):
             f"反馈{row['actual_deg'][j]:.3f}°，偏差{row['maximum_error_deg']:.3f}°，"
             f"参考时间{row['reference_time_s']:.3f}s，反馈年龄{row['feedback_age_ms']:.1f}ms"
             '（非原生触发瞬间数据）')
-    if summary['frequency_hz']==50:
-        text+='；当前50Hz低跟随，可能存在跟随延迟；可选200Hz高跟随验证，运动时长不会因频率提高而缩短'
+    if summary['frequency_hz'] in (10,50):
+        text+=f"；当前{summary['frequency_hz']}Hz低跟随，可能存在跟随延迟；可选200Hz高跟随验证"
     return text
 
 
@@ -72,15 +72,19 @@ def execute(client,program,checked,program_path,cancelled,on_point,mark_started,
     phase_index=checked.get('phase_index')
     motion_program=program_for_execution(program,phase_index)
     phase_scope={} if phase_index is None else {'phase_index':phase_index}
-    from .canfd_profile import profile
-    timing=profile(cfg.canfd_frequency_hz);period=timing['period_s']
+    from .canfd_profile import profile, transport_profile
+    from .canfd_transport import high_follow_sample_plan
+    reference=profile(cfg.canfd_frequency_hz)
+    timing=transport_profile(cfg);period=timing['period_s']
+    jerk_limit=(None if cfg.canfd_interpolate_points and not cfg.canfd_plan_jerk_enabled else cfg.plan_jerk_deg_s3)
     runner=runner_factory();feedback=feedback_factory(client);monitor=None;publisher=None
-    if hasattr(runner,'configure_frequency'):runner.configure_frequency(cfg.canfd_frequency_hz)
-    elif cfg.canfd_frequency_hz!=200:raise RobotError('当前发送内核不支持切换CANFD频率')
     end_monitor=threading.Event();ready=threading.Event();failures=[]
     fresh_feedback=threading.Condition();telemetry=queue.Queue(maxsize=1)
     summary={'mode':MODE,'sample_period_s':period,'frequency_hz':timing['frequency_hz'],'follow':timing['follow'],
+        'reference_frequency_hz':reference['frequency_hz'],'reference_period_s':reference['period_s'],
         'interpolate_points':cfg.canfd_interpolate_points,
+        'trajectory_jerk_limit_enabled':jerk_limit is not None,
+        'sample_startup_geometry':cfg.canfd_sample_startup_geometry,
         'trajectory_mode':0,'radio':0,'blend_r':None,'original_targets_preserved':True,
         'all_original_targets_sent':False,'all_intermediate_arrivals_individually_verified':False,
         'feedback_verified_endpoints':0,'completed':False,'sent_samples':0,
@@ -104,8 +108,11 @@ def execute(client,program,checked,program_path,cancelled,on_point,mark_started,
                 'maximum_target_error_deg':0,'sample_period_s':period,
                 'frequency_hz':timing['frequency_hz'],'follow':timing['follow'],
                 'command_acceptance_is_not_arrival':True,
+                'reference_frequency_hz':reference['frequency_hz'],
                 'controller_joint_max_speed_acc':client._keypoint_dynamics,**detail}))
     try:
+        if hasattr(runner,'configure_frequency'):runner.configure_frequency(timing['frequency_hz'])
+        elif timing['frequency_hz']!=200:raise RobotError('当前发送内核不支持切换CANFD频率')
         stopped();runner.bind_sdk(client.require()) # Check ABI before configuration or motion.
         bundle=validated_bundle if validated_bundle is not None else ValidatedEditorBundle.load(program_path,cancel=cancelled)
         if not isinstance(bundle,ValidatedEditorBundle):raise RobotError('CANFD缺少本次有效程序快照')
@@ -115,35 +122,67 @@ def execute(client,program,checked,program_path,cancelled,on_point,mark_started,
         initial=client.verified_feedback()['state'];emit(initial,'planning_continuous_curve')
         velocity,acceleration=client._keypoint_dynamics
         plan=timed('time_planning_and_entry_audit',lambda:prepare(program,program_path,velocity,acceleration,speed_percent=cfg.speed_percent,
-            jerk_deg_s3=cfg.plan_jerk_deg_s3,entry_joint_deg=initial['joint'],cancel=cancelled,sample_period_s=period,
+            jerk_deg_s3=jerk_limit,entry_jerk_deg_s3=cfg.plan_jerk_deg_s3,entry_joint_deg=initial['joint'],cancel=cancelled,
+            sample_period_s=reference['period_s'],
             interpolate_points=cfg.canfd_interpolate_points,
+            sample_startup_geometry=cfg.canfd_sample_startup_geometry,
             validated_bundle=bundle,
             progress=lambda d:emit(initial,d['stage'],checked_edge=d['edge'],
                 curve_edges=d['edges'],checked_curve_samples=d['checked_curve_samples'],
                 reused_curve_edges=d.get('reused_edges',0),persistent_cached_edges=d.get('persistent_cached_edges',0),
                 newly_checked_curve_edges=d.get('newly_checked_curve_edges',0),cache_error=d.get('cache_error')),**phase_scope))
+        if plan.get('period_s')!=reference['period_s']:
+            raise RobotError('CANFD规划周期与设置不一致；未下发运动')
+        if reference['period_s']!=period:
+            plan=high_follow_sample_plan(plan)
         if plan.get('period_s')!=period:
             raise RobotError('CANFD样本周期与发送周期不一致；未下发运动')
+        plan.update(reference_frequency_hz=reference['frequency_hz'],transport_frequency_hz=timing['frequency_hz'])
         if (plan.get('curve_geometry_checked') is not False or
             plan.get('curve_audit',{}).get('internal_geometry_checked') is not False):
             raise RobotError('CANFD内部插值检查状态标记不一致；未下发')
-        if (plan.get('entry_curve_audit') or {}).get('passed') is not True:
+        entry_audit=plan.get('entry_curve_audit') or {}
+        if entry_audit.get('passed') is not True:
             raise RobotError('CANFD未取得实际姿态→首点进场检查结果；未下发')
+        if cfg.canfd_sample_startup_geometry:
+            entry_ok=entry_audit.get('sampled_geometry_checked') is True
+        else:
+            entry_ok=(entry_audit.get('sampled_geometry_checked') is False
+                and entry_audit.get('status')=='endpoints_only_operator_disabled' and entry_audit.get('checked_endpoints')==2)
+        if not entry_ok:raise RobotError('CANFD进场检查范围和本次选择不一致；未下发')
         direct_audit=plan.get('direct_path_audit')
         if plan.get('interpolate_points') is not cfg.canfd_interpolate_points:
             raise RobotError('CANFD规划与所选点间插值设置不一致；未下发')
-        if not cfg.canfd_interpolate_points and ((direct_audit or {}).get('passed') is not True
-                or (plan.get('direct_dynamics') or {}).get('passed') is not True):
-            raise RobotError('CANFD原始点直发未通过命令间动态约束和路径检查；未下发')
+        if not cfg.canfd_interpolate_points:
+            if (plan.get('direct_dynamics') or {}).get('passed') is not True:
+                raise RobotError('CANFD原始点直发未通过命令间动态约束；未下发')
+            direct_audit=direct_audit or {}
+            if cfg.canfd_sample_startup_geometry:
+                direct_ok=direct_audit.get('passed') is True and direct_audit.get('sampled_geometry_checked') is True
+            else:
+                direct_ok=(direct_audit.get('passed') is False and direct_audit.get('sampled_geometry_checked') is False
+                    and direct_audit.get('status')=='operator_disabled')
+            if not direct_ok:raise RobotError('CANFD原始点直发路径检查范围和本次选择不一致；未下发')
         if client._feedback_restriction_model is not None:
             if plan.get('restrictions_configured') is not True:
                 raise RobotError('CANFD最终曲线未绑定已启用限制点；未下发')
-            client.last_restriction_audit=dict(status=('direct_joint_chords_checked' if direct_audit else
+            direct_checked=(direct_audit or {}).get('passed') is True
+            client.last_restriction_audit=dict(status=('direct_joint_chords_checked' if direct_checked else
                 'runtime_feedback_only_internal_curve_not_scanned'),
-                passed=bool(direct_audit),checked=bool(direct_audit),internal_curve_checked=False,
+                passed=direct_checked,checked=direct_checked,internal_curve_checked=False,
                 runtime_feedback_monitor_enabled=True,entry_curve_audit=plan['entry_curve_audit'],
                 source_program_sha256=plan['source_program_sha256'],physical_motion_sent=False)
         samples=timed('prepare_samples',lambda:samples_for(plan,cancelled));stopped()
+        from .canfd_tcp_speed import summarize
+        from .offline_kinematics import Arm
+        tcp_speed=timed('prepare_tcp_speed_preview',lambda:summarize(plan,
+            Arm(bundle.path.parent/'models/physical_model.urdf'),bundle.program['tool_tcp_mm_deg'],
+            cancelled,samples=samples))
+        plan['planned_tcp_speed']=tcp_speed
+        summary['planned_tcp_speed']=tcp_speed
+        preview=dict(planned_tcp_speed=tcp_speed,source_program_sha256=bundle.digest,
+            reference_frequency_hz=reference['frequency_hz'],plan_jerk_deg_s3=jerk_limit,**phase_scope)
+        stopped()
         folder=Path(program_path).parent/'canfd_runs'/(time.strftime('%Y%m%d_%H%M%S_')+uuid.uuid4().hex[:8])
         folder.mkdir(parents=True,exist_ok=False)
         (folder/'continuous_joint_plan.json').write_text(json.dumps(plan,ensure_ascii=False,allow_nan=False),encoding='utf-8')
@@ -168,7 +207,7 @@ def execute(client,program,checked,program_path,cancelled,on_point,mark_started,
             summary['feedback_watchdog_source']='native_udp_receiver'
         native_feedback=bool(getattr(runner,'native_feedback_active',False))
         summary['feedback_timestamp_probe_attempts']=getattr(feedback,'timestamp_probe_attempts',None)
-        emit(initial,'waiting_stream_feedback')
+        emit(initial,'waiting_stream_feedback',tcp_speed_preview=preview)
         final=samples[-1];stable=0;last_emit=0.;tracking_bad_since=None;active_seen=False
         knot_times=[k['time_s'] for k in plan['knots']]
         def publish():
@@ -192,6 +231,7 @@ def execute(client,program,checked,program_path,cancelled,on_point,mark_started,
                 except queue.Full:pass
         def watch():
             nonlocal stable,last_emit,tracking_bad_since,active_seen
+            first_sent_at=None
             try:
                 while not end_monitor.is_set():
                     if cancelled():runner.cancel();return
@@ -201,13 +241,16 @@ def execute(client,program,checked,program_path,cancelled,on_point,mark_started,
                     now=time.monotonic()
                     stats=runner.stats();sent=stats['sent_samples']
                     status=state.get('arm_current_status')
-                    if status=='move_through_joint':active_seen=True
-                    if status in ('stop','slow_stop'):
-                        # UDP can retain a previous controlled stop until the
-                        # first command of this explicitly authorized new run.
-                        if active_seen or (run_origin[0] and now-run_origin[0]>.1):
+                    if not native_feedback and run_origin[0] is not None:
+                        # Native feedback rejects stop itself using the first
+                        # scheduled send as origin. With the Python receiver,
+                        # start the grace only once the sender accepts a sample.
+                        if sent and first_sent_at is None:first_sent_at=now
+                        if status=='move_through_joint':active_seen=True
+                        if status in ('stop','slow_stop') and (
+                                active_seen or (first_sent_at is not None and now-first_sent_at>.1)):
                             raise RobotError('CANFD运行反馈停止：'+status)
-                    # Final target is held at 200Hz until distinct fresh UDP
+                    # Final target is held at the selected rate until distinct fresh UDP
                     # packets confirm it; callbacks never certify middle knots.
                     target_error=float(max(abs(a-b) for a,b in zip(state['joint'],final)))
                     stable=stable+1 if (status not in ('stop','slow_stop') and
@@ -248,7 +291,7 @@ def execute(client,program,checked,program_path,cancelled,on_point,mark_started,
         if failures:raise RobotError('CANFD反馈准备失败：'+str(failures[0]))
         stopped()
         # Hold the same SDK lock across native execution: no TCP getters or
-        # other commands may interrupt the 5ms sender. stop() cancels native
+        # other commands may interrupt the timed sender. stop() cancels native
         # BEFORE waiting for this lock, so software stop is not deadlocked.
         with client.lock:
             current=timed('final_verified_tcp_feedback',lambda:client.verified_feedback()['state'])

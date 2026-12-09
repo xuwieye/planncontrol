@@ -20,9 +20,9 @@ python d405_handeye/main.py
 1. 根据平台安装 `d405_handeye/requirements-hardware.txt`。D405 需要 RealSense 驱动和 USB 权限，RealMan SDK 需与控制器及本机构建匹配。
 2. Linux 上需要 CANFD 或关节力位透传时，安装支持 C++17 的编译器，运行 `bash scripts/build_native.sh`。构建会产生平台专用的 `libcanfd_stream.so`。可用 `--with-test-stub` 额外构建测试替身。
 3. 若要做含 SDK 的本地运动学分析，在离线回归前安装同版本 RealMan SDK。测试中的 SDK 算法调用可在无控制器的环境运行。
-4. 在①页配置控制器地址或导航控制台地址，在⑤页选择站位、参考点云和对应项目。导航控制台是独立进程。LingBot 深度优化需要单独准备兼容的 Torch、LingBot `mdm` 包和权重。ROS 只读状态桥需要 ROS 2 的 `rclpy` 与 `sensor_msgs`。
+4. 在①页配置控制器地址或导航控制台地址，在⑤页选择站位、参考点云和对应项目。导航控制台是独立进程。LingBot 深度优化需要同一环境中的兼容 Torch、LingBot `mdm` 包及权重，见 [LingBot 安装与 GPU 排查](LINGBOT_ORIN.zh-CN.md)。ROS 只读状态桥需要 ROS 2 的 `rclpy` 与 `sensor_msgs`。
 
-`run_offline.py` 运行移植后可复现的回归基线。在 `tests/` 中还有原生、性能和现场历史重放入口，按对应脚本参数提供 C++ 替身或本地模型、轨迹报告。真机接入与逐阶段操作见 [操作手册](USER_GUIDE.zh-CN.md)。
+`run_offline.py` 运行移植后可复现的回归基线。可用 `python tests/test_lingbot_device.py` 单独检查模拟设备选择及等级传递。在 `tests/` 中还有原生、性能和现场历史重放入口，按对应脚本参数提供 C++ 替身或本地模型、轨迹报告。真机接入与逐阶段操作见 [操作手册](USER_GUIDE.zh-CN.md)。
 
 ## 配置和数据位置
 

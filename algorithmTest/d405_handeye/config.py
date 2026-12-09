@@ -226,10 +226,12 @@ LINGBOT_MODEL = "robbyant/lingbot-depth-pretrain-vitl-14-v0.5"
 #: 权重下载/查询用的 HF 端点（本机 huggingface.co 不可达，默认走镜像）；
 #: 留空 = 不设置，用环境变量 HF_ENDPOINT 或官方站点
 LINGBOT_HF_ENDPOINT = "https://hf-mirror.com"
-#: ViT token 预算 1..9：越低越省显存/越快、精度略降（8GB 卡实测 9 无压力）
+#: ViT token 预算 1..9：越低越快，精度略降。CUDA 默认用 9
 LINGBOT_RESOLUTION_LEVEL = 9
-#: 推理设备：auto = 有 CUDA 用 CUDA，否则 CPU（CPU 也能跑，但慢到只适合冒烟）
-LINGBOT_DEVICE = "auto"
+#: Jetson CPU 推理默认预算。大幅减少单帧计算量；可按现场精度需求提高到 1..9
+LINGBOT_JETSON_CPU_RESOLUTION_LEVEL = 3
+#: 推理设备：默认恢复 CUDA；可在④页手动切换 auto / cpu / cuda
+LINGBOT_DEVICE = "cuda"
 
 # ============================================================ 配准拼接默认（④ 页「配准拼接」）
 # 口径参考旁边工程 merge.py 的多尺度 point-to-plane ICP + 位姿图（那边跑在 Windows 的 open3d 上）。

@@ -236,6 +236,7 @@ class StitchSettings:
     frames_per_pose: int = config.STITCH_CAPTURE_FRAMES
     auto_zero_tool: bool = config.STITCH_AUTO_ZERO_TOOL
     settle_check: bool = config.STITCH_SETTLE_CHECK
+    lingbot_device: str = config.LINGBOT_DEVICE
     settle: Tuple[float, float, float, float] = (
         config.STITCH_SETTLE_MS, config.STITCH_SETTLE_SPEED_MM_S,
         config.STITCH_SETTLE_ANGLE_DEG_S, config.STITCH_SETTLE_TIMEOUT_S)
@@ -258,6 +259,11 @@ class StitchSettings:
             settings.auto_zero_tool = bool(params["auto_zero_tool"])
         if "settle_check" in params:
             settings.settle_check = bool(params["settle_check"])
+        if "lingbot_device" in params:
+            device = str(params["lingbot_device"] or config.LINGBOT_DEVICE).lower()
+            if device not in {"auto", "cpu", "cuda"}:
+                raise StitchError(f"LingBot 推理设备无效：{device}")
+            settings.lingbot_device = device
         return settings
 
     def to_dict(self) -> Dict:
@@ -268,6 +274,7 @@ class StitchSettings:
             "frames_per_pose": int(self.frames_per_pose),
             "auto_zero_tool": bool(self.auto_zero_tool),
             "settle_check": bool(self.settle_check),
+            "lingbot_device": str(self.lingbot_device),
             "settle": [float(value) for value in self.settle],
         }
 
@@ -277,6 +284,7 @@ class StitchSettings:
         return (f"步长 {self.pixel_stride}px · 深度 {low:g}~{high:g}m · 体素 {voxel} · "
                 f"连抓 {self.frames_per_pose} 帧 · "
                 f"零工具系 {'开' if self.auto_zero_tool else '关'} · "
+                f"LingBot设备 {self.lingbot_device} · "
                 f"静止检查 {'开' if self.settle_check else '关'}")
 
 
@@ -689,7 +697,7 @@ class StitchRunner:
 
     # ---------------------------------------------------------------- LingBot 优化云
     def ensure_lingbot(self, indices: Optional[Sequence[int]] = None,
-                       force: bool = False) -> Dict:
+                       force: bool = False, device: Optional[str] = None) -> Dict:
         """给（勾选的）样本生成 LingBot 优化云；已有两件套的直接复用。
 
         失败**整批中断**并点名样本（不静默跳过：悄悄少拼一个样本，比报错难查得多；
@@ -725,7 +733,9 @@ class StitchRunner:
                 progress(int((slot - 1) * 100 / len(folders)),
                          f"LingBot 优化 {slot}/{len(folders)}：{folder.name}")
             try:
-                info = lingbot.ensure_sample(folder, force=force, on_log=self._log)
+                selected_device = device or self.settings.lingbot_device
+                info = lingbot.ensure_sample(folder, force=force, on_log=self._log,
+                                             device=selected_device)
             except lingbot.LingbotError as exc:
                 raise StitchError(f"{folder.name}：{exc}") from exc
             status = str(info.get("status") or "generated")

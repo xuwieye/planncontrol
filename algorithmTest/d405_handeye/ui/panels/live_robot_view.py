@@ -8,6 +8,7 @@ from trajectory_editor.view import EditorView
 from trajectory_editor import render
 from cleanbot_hardware.feedback_view import FeedbackCache,LiveModel
 from cleanbot_hardware.alarms import alarm_text
+from utils.transforms import pose_to_matrix
 
 
 class LiveArmCanvas(EditorView):
@@ -256,6 +257,7 @@ class LiveArmCanvas(EditorView):
 
 
 class LiveRobotView(QtWidgets.QGroupBox):
+    tcp_speed_changed=QtCore.pyqtSignal(str)
     detach_requested=QtCore.pyqtSignal()
 
     def __init__(self,data_root,settings,parent=None):
@@ -265,6 +267,7 @@ class LiveRobotView(QtWidgets.QGroupBox):
         self._requested=None;self._rendered=None;self._model_error='';self._last_tcp=None
         self._program_key=None;self._program=None;self._alarm=''
         self._target_map={};self._published_signature=None
+        self._tcp_speed_sample=None;self._tcp_speed_text=''
         self._last_publish_time=None;self.pose_sample_time=None
         layout=QtWidgets.QVBoxLayout(self);row=QtWidgets.QHBoxLayout();layout.addLayout(row)
         self.status=QtWidgets.QLabel('未连接 · 不显示预设姿态');row.addWidget(self.status,1)
@@ -335,6 +338,8 @@ class LiveRobotView(QtWidgets.QGroupBox):
         self.canvas.set_restriction_points(program.get('restriction_config') if program else None)
         self.canvas.planned_tool=tool if program else None
         self._requested=key;self._rendered=None;self._last_publish_time=None;self.tcp=tcp;self.tool=tool;self.clear_trail()
+        self._tcp_matrix=pose_to_matrix([*(np.asarray(tcp[:3])/1000),*np.deg2rad(tcp[3:])])
+        self._clear_tcp_speed()
         try:
             if key[0]!=self._model_path:
                 self.model=LiveModel(key[0]);self._model_path=key[0]
@@ -396,10 +401,12 @@ class LiveRobotView(QtWidgets.QGroupBox):
         if self.target_pose_note.isHidden()==bool(text):self.target_pose_note.setVisible(bool(text))
 
     def begin_run(self):
+        self._clear_tcp_speed()
         self.canvas.active_target=None;self.canvas.last_reached_target=None
         self.canvas.reached=set();self.canvas.run_status='running'
 
     def end_run(self,status):
+        self._clear_tcp_speed()
         self.canvas.run_status=status;self.canvas.update()
 
     def mark_reached(self,phase,index):
@@ -411,7 +418,9 @@ class LiveRobotView(QtWidgets.QGroupBox):
             self.canvas.update()
 
     def set_connected(self,connected):
-        if self.cache.connected!=bool(connected):self._alarm=''
+        if self.cache.connected!=bool(connected):
+            self._alarm=''
+            self._clear_tcp_speed()
         self.cache.set_connected(connected);self._rendered=None;self.refresh()
 
     def accept_state(self,state,source='共享状态反馈'):
@@ -422,6 +431,16 @@ class LiveRobotView(QtWidgets.QGroupBox):
                 errors=state.get('err');codes=errors.get('err',[]) if isinstance(errors,dict) else []
             self._alarm=alarm_text(codes if isinstance(codes,(list,tuple)) else [codes])
             progress=state.get('motion_progress',{})
+            if (self._program and self.model and self.canvas.run_status=='running'
+                    and progress.get('execution_mode')=='canfd_stream'
+                    and progress.get('stage') in ('streaming','confirming_endpoint')
+                    and progress.get('sent_samples',0)>0
+                    and state.get('feedback_source') in ('controller_udp','controller_udp_native')):
+                speeds=state.get('joint_speed_deg_s')
+                if (isinstance(speeds,(list,tuple)) and len(speeds)==7
+                        and all(type(value) in (int,float) and np.isfinite(value) for value in speeds)):
+                    self._tcp_speed_sample=(self.cache.sample_time,self.cache.q,speeds)
+                else:self._clear_tcp_speed()
             if self.canvas.run_status=='running' and progress:
                 key=(progress.get('phase'),progress.get('index'))
                 if key not in self.canvas.reached and key in self._target_map:self.canvas.active_target=key
@@ -429,6 +448,16 @@ class LiveRobotView(QtWidgets.QGroupBox):
 
     def feedback_failed(self,message):
         self.cache.error='反馈读取失败：'+str(message)
+        self._clear_tcp_speed()
+
+    def _show_tcp_speed(self,text):
+        if self._tcp_speed_text!=text:
+            self._tcp_speed_text=text
+            self.tcp_speed_changed.emit(text)
+
+    def _clear_tcp_speed(self):
+        self._tcp_speed_sample=None
+        self._show_tcp_speed('')
 
     def _render_policy_changed(self,*_):
         # This is a display budget, never a controller/feedback polling setting.
@@ -443,8 +472,15 @@ class LiveRobotView(QtWidgets.QGroupBox):
         if label.text()!=text:label.setText(text)
 
     def refresh(self):
+        status,age=self.cache.status()
+        if self._tcp_speed_sample is not None:
+            stamp,q,speeds=self._tcp_speed_sample
+            if status=='live' and self.cache.clock()-stamp<=.25 and self.model:
+                speed=self.model.tcp_linear_speed(q,speeds,self._tcp_matrix)
+                self._show_tcp_speed(f'{speed:.1f} mm/s')
+            else:self._clear_tcp_speed()
         if not self.isVisible():return
-        status,age=self.cache.status();live=status=='live' and self.model is not None
+        live=status=='live' and self.model is not None
         labels={'live':'实际反馈同步中','stale':'反馈超时 · 灰色为最后姿态，不代表当前姿态',
             'waiting':'已连接 · 等待新的实际反馈','disconnected':'未连接 · 不代表当前姿态',
             'failed':'反馈读取失败 · 灰色姿态已失效'}

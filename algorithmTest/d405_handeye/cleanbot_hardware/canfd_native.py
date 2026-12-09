@@ -39,7 +39,16 @@ class NativeRunner:
 
     def configure_frequency(self,frequency_hz):
         from .canfd_profile import profile
-        self.timing=profile(frequency_hz)
+        timing=profile(frequency_hz)
+        if frequency_hz==10:
+            supports=getattr(self.lib,'cb_canfd_period_supported',None)
+            if supports is None:
+                raise RobotError('原生CANFD内核不支持10 Hz，请安装完整更新')
+            supports.argtypes=[C.c_int64]
+            supports.restype=C.c_int
+            if supports(timing['period_ns'])!=1:
+                raise RobotError('原生CANFD内核不支持10 Hz，请安装完整更新')
+        self.timing=timing
 
     def bind_sdk(self, arm):
         from Robotic_Arm import rm_robot_interface as sdk
@@ -170,6 +179,10 @@ class ForceNativeRunner(NativeRunner):
             self.lib.cb_force_set_z_limit.restype=C.c_int
         self._force_frame=None;self._reference_poses=None;self._force_limits=None
         self.native_contact_active=False
+
+    def configure_frequency(self,frequency_hz):
+        from .canfd_profile import force_profile
+        self.timing=force_profile(frequency_hz)
 
     def bind_sdk(self,arm):
         from Robotic_Arm import rm_robot_interface as sdk

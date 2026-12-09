@@ -13,6 +13,7 @@ from pathlib import Path
 
 import numpy as np
 
+from .canfd_profile import MOTION_FREQUENCIES_HZ, profile
 from .timed_joint_plan import _positive, _joint, target_digest
 
 SCHEMA = 'cleanbot.continuous_joint_plan.v1'
@@ -20,6 +21,7 @@ SCHEMA = 'cleanbot.continuous_joint_plan.v1'
 # total=5*line_count, clip indices=time_ms/5. See docs/TEACH_REPLAY.md.
 PERIOD_S = .005
 PERIOD_EVIDENCE = 'current_controller_official_pendant_5ms_per_line'
+PLAN_PERIODS_S = {profile(hz)['period_s']: hz for hz in MOTION_FREQUENCIES_HZ}
 
 
 def _cancel(cancel):
@@ -74,14 +76,17 @@ def _controls(q, durations, stop, tangent_scale):
 
 
 def _timing_limits(velocity_deg_s, acceleration_deg_s2, jerk_deg_s3, speed_percent, sample_period_s):
-    if type(sample_period_s) not in (int,float) or sample_period_s not in (.005,.02):
-        raise ValueError('连续曲线采样周期须为5或20ms')
+    if type(sample_period_s) not in (int,float) or sample_period_s not in PLAN_PERIODS_S:
+        raise ValueError('连续曲线采样周期须为5、20或100ms')
     if type(speed_percent) is not int or not 1 <= speed_percent <= 100:
         raise ValueError('规划速度须为1～100整数')
     velocity = np.asarray(_positive(velocity_deg_s, '速度'), float)
     acceleration = np.asarray(_positive(acceleration_deg_s2, '加速度'), float)
-    jerk = np.asarray(_positive([jerk_deg_s3] * 7 if np.isscalar(jerk_deg_s3) else jerk_deg_s3, '规划jerk'), float)
-    return [x * speed_percent / 100 for x in (velocity, acceleration, jerk)]
+    jerk = None
+    if jerk_deg_s3 is not None:
+        values = [jerk_deg_s3] * 7 if np.isscalar(jerk_deg_s3) else jerk_deg_s3
+        jerk = np.asarray(_positive(values, '规划jerk'), float) * speed_percent / 100
+    return velocity * speed_percent / 100, acceleration * speed_percent / 100, jerk
 
 
 def _targets(program, entry_joint_deg=None):
@@ -101,15 +106,18 @@ def _targets(program, entry_joint_deg=None):
 
 def build(program, velocity_deg_s, acceleration_deg_s2, *, speed_percent=100,
           jerk_deg_s3=6000., entry_joint_deg=None, tangent_scale=None, cancel=None,sample_period_s=PERIOD_S):
+    """Retime a C2 curve, with None disabling only the optional jerk bound."""
     v, a, j = _timing_limits(velocity_deg_s, acceleration_deg_s2, jerk_deg_s3, speed_percent, sample_period_s)
     period = float(sample_period_s)
     phases, q, mapping = _targets(program, entry_joint_deg)
     if len(q) < 2:
         raise ValueError('连续轨迹至少需要两个点')
     delta = np.abs(np.diff(q, axis=0))
-    duration = np.maximum.reduce([np.max(1.875 * delta / v, axis=1),
-        np.max(np.sqrt((10 / math.sqrt(3)) * delta / a), axis=1),
-        np.max(np.cbrt(60 * delta / j), axis=1), np.full(len(delta), period)])
+    minimum_durations = [np.max(1.875 * delta / v, axis=1),
+        np.max(np.sqrt((10 / math.sqrt(3)) * delta / a), axis=1), np.full(len(delta), period)]
+    if j is not None:
+        minimum_durations.append(np.max(np.cbrt(60 * delta / j), axis=1))
+    duration = np.maximum.reduce(minimum_durations)
     counts = np.maximum(1, np.ceil(duration / period)).astype(np.int64)
     stop = {0, len(q) - 1}
     if entry_joint_deg is not None:
@@ -122,8 +130,9 @@ def build(program, velocity_deg_s, acceleration_deg_s2, *, speed_percent=100,
         duration = counts * period
         control, knot_velocity = _controls(q, duration, stop, scales)
         bounds = derivative_bounds(control, duration)
-        factors = np.maximum.reduce([np.max(bounds[0] / v, axis=1),
-            np.sqrt(np.max(bounds[1] / a, axis=1)), np.cbrt(np.max(bounds[2] / j, axis=1))])
+        factors = np.maximum(np.max(bounds[0] / v, axis=1), np.sqrt(np.max(bounds[1] / a, axis=1)))
+        if j is not None:
+            factors = np.maximum(factors, np.cbrt(np.max(bounds[2] / j, axis=1)))
         if np.max(factors) <= 1 + 1e-10:
             break
         counts = np.maximum(counts, np.ceil(counts * np.where(factors > 1, factors * 1.002, 1))).astype(np.int64)
@@ -134,10 +143,12 @@ def build(program, velocity_deg_s, acceleration_deg_s2, *, speed_percent=100,
     if np.min(monotone) < -1e-9:
         raise ValueError('内部错误：曲线控制点非单调')
     original_offset = int(entry_joint_deg is not None)
+    period_evidence = (PERIOD_EVIDENCE if period == PERIOD_S
+                       else f'operator_selected_CANFD_{PLAN_PERIODS_S[period]}Hz_low_follow')
     return {'schema': SCHEMA, 'phases': phases, 'original_target_sha256': target_digest(phases),
-        'entry_joint_deg': entry_joint_deg, 'period_s': period, 'period_evidence': (PERIOD_EVIDENCE if period==PERIOD_S else 'operator_selected_CANFD_50Hz_low_follow'),
+        'entry_joint_deg': entry_joint_deg, 'period_s': period, 'period_evidence': period_evidence,
         'speed_percent': speed_percent, 'derivative_limits': {'velocity_deg_s': v.tolist(),
-            'acceleration_deg_s2': a.tolist(), 'jerk_deg_s3': j.tolist()},
+            'acceleration_deg_s2': a.tolist(), 'jerk_deg_s3': j.tolist() if j is not None else None},
         'peak_derivative_bounds': dict(zip(('velocity_deg_s', 'acceleration_deg_s2', 'jerk_deg_s3'),
             [np.max(b, axis=0).tolist() for b in bounds])),
         'knots': [dict(m, tick=int(tick), time_s=float(tick * period), joint_deg=row.tolist(),
@@ -158,7 +169,8 @@ def build(program, velocity_deg_s, acceleration_deg_s2, *, speed_percent=100,
         'algorithm': 'monotone quintic Bezier/Hermite C2 + shared tangents + Bernstein derivative bounds + tick retiming',
         'limitations': ['每个原关节目标保留；轴反向时该轴速度为0，必要时整臂仍会减速/停止',
             '中间曲线不同于原关节直线，必须重新检查；TCP曲线不保证等于原接触曲线',
-            'C2不代表jerk连续或最优；jerk为规划输入，不是负载和真实跟踪验证',
+            ('规划未限制jerk；报告记录曲线jerk上界' if j is None
+             else 'C2不代表jerk连续或最优；jerk为规划输入，不是负载和真实跟踪验证'),
             '控制器5ms来自当前官方示教页面；实际回放时间和跟踪误差仍须实测',
             'TXT量化为0.001°，其差分加速度/jerk不能当作解析曲线导数']}
 
@@ -170,6 +182,8 @@ def build_direct(program, velocity_deg_s, acceleration_deg_s2, *, speed_percent=
                  jerk_deg_s3=6000., cancel=None, sample_period_s=PERIOD_S):
     """One original joint target per tick. Chord controls are for offline checks."""
     _cancel(cancel)
+    if jerk_deg_s3 is None:
+        raise ValueError('原始关节点直发要求有限的规划jerk上限')
     limits = _timing_limits(velocity_deg_s, acceleration_deg_s2, jerk_deg_s3, speed_percent, sample_period_s)
     period = float(sample_period_s)
     phases, joints, mapping = _targets(program)

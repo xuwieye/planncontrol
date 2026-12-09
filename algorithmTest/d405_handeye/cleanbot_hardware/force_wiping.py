@@ -70,8 +70,8 @@ class WipingSettings:
 def stream_parameter(settings,joint,frequency_hz,param_type):
     """Construct the official struct only. Caller supplies the SDK type, no handle."""
     from .client import vector
-    from .canfd_profile import profile
-    timing=profile(frequency_hz)
+    from .canfd_profile import force_profile
+    timing=force_profile(frequency_hz)
     return param_type(flag=0,joint=vector(joint,7,'关节参考'),follow=timing['follow'],
         trajectory_mode=0,radio=0,**settings.sdk_parameters())
 

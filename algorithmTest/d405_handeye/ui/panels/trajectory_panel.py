@@ -191,11 +191,13 @@ class BoardWindow(HardwareWindow):
             if p.get('execution_mode')=='canfd_stream':
                 stage=p.get('stage')
                 if stage=='planning_continuous_curve':
-                    self.progress.setText('CANFD：正在重新计算插值时间规划并核对实际起点，不读写缓存；尚未运动。')
+                    self.progress.setText('CANFD：正在重新计算时间规划并核对实际起点，不读写缓存；尚未运动。')
                 elif stage=='auditing_continuous_curve':
                     self.progress.setText(f'CANFD：实际起点→首点进场检查{p.get("checked_curve_samples",0)}个样本；'
                         '不读写检查缓存，不扫描内部曲线；尚未运动。')
                 elif stage=='waiting_stream_feedback':
+                    if p.get('tcp_speed_preview') and hasattr(self,'compact'):
+                        self.compact.show_canfd_speed_preview(p['tcp_speed_preview'])
                     self.progress.setText('CANFD：等待独立UDP实际反馈，尚未发送运动。')
                 else:
                     self.progress.setText(f'CANFD {p.get("frequency_hz",200)} Hz · {p.get("sent_samples",0)}/{p.get("planned_sample_count",0)}样本 · '
@@ -522,6 +524,8 @@ class BoardWindow(HardwareWindow):
                 f'{data["interior_stationary_knots"]}个中间点需停稳；'+
                 ('内部曲线未逐样本检查；每次重新计算，不读写缓存。'
                  if data.get('curve_geometry_checked') is False else '新曲线采样检查已通过。'))
+            if 'planned_tcp_speed' in data:
+                self.compact.show_canfd_speed_preview(data)
             self.progress.setText(text)
             if hasattr(self,'compact'):
                 self.compact.timing_note.setText(text);self.compact.timing_note.setToolTip(data['plan_path'])
@@ -601,7 +605,10 @@ class BoardWindow(HardwareWindow):
         if name=='执行':
             index=self.service.execution_phase_index
             target='首点' if index is None else f'第 {index+1} 段首点'
-            self.progress.setText(f'正在核对轨迹文件、设备状态及当前→{target}的进场路径；完成检查前不运动。')
+            cfg=self.service.config
+            scope=('进场两端' if cfg.execution_mode=='canfd_stream' and not cfg.canfd_sample_startup_geometry
+                   else f'当前→{target}的进场路径')
+            self.progress.setText(f'正在核对轨迹文件、设备状态及{scope}；完成检查前不运动。')
         self.activity_changed.emit()
         return result
 

@@ -157,8 +157,8 @@ def execute(client,root,program_path,profile_path,settings,phase_index,limits,*,
     settings.validate();limits=validate_limits(limits,settings)
     sdk_parameters=settings.sdk_parameters()
     tool_z_only=tuple(sdk_parameters['control_mode'])==TOOL_Z_FORCE_MOTION
-    from .canfd_profile import profile as frequency_profile
-    timing=frequency_profile(frequency_hz);period=timing['period_s']
+    from .canfd_profile import force_profile
+    timing=force_profile(frequency_hz);period=timing['period_s']
     if cancel():raise RobotError('力位透传准备已取消')
     profile_digest=sha(profile_path)
     profile=timed('initial_profile_validation',lambda:validate_profile(client,profile_path))

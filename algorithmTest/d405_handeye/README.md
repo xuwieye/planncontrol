@@ -186,10 +186,11 @@ D405 的深度原点在左红外光心（与彩色差 0.017mm / 0.371°，0.4m �
 「演示数据」只灌一组合成点云，用来试手感，不接相机。
 
 **LingBot 优化云（深度精修）**：「显示」行还有一个「**LingBot 优化云**」复选框 —— 勾上后
-**显示与拼接**都改用 LingBot-Depth 精修深度重建的点云；不勾 = 原始深度云（`cloud_00.npz`）。
+**显示与拼接**都改用 LingBot-Depth 精修深度重建的点云。关闭后使用原始深度云 `cloud_00.npz`。
+「LingBot 设备」支持 GPU / CUDA、CPU 或自动，首次默认 GPU。GPU 默认 level 9，Jetson CPU 默认 level 3。详见 [LingBot 使用与 Orin GPU 排查](../docs/LINGBOT_ORIN.zh-CN.md)。
 
 * 样本目录里没有优化两件套（`lingbot_depth.png` + `lingbot_cloud_00.npz`）时**现场生成**
-  （首次要加载模型 ~15s，之后每样本 ~2s；生成物留在样本目录，之后秒级复用；点云同步多写一份
+  （首次需要加载模型。后续推理速度取决于设备、等级和输入；生成物保存在样本目录。点云同步写一份
   `lingbot_cloud_00.ply` 副本，相机原色、直接拖进 CloudCompare/MeshLab 看）——
   即「有就直接用、没有就生成一份」；
 * 勾选那一瞬间就把当前画面换过来：单样本直接换；合并结果用**上次的位姿**在内存里重拼
@@ -202,9 +203,8 @@ D405 的深度原点在左红外光心（与彩色差 0.017mm / 0.371°，0.4m �
   （模型/等级/点数/耗时/深度统计）。
 
 前置条件：GUI 环境已装 torch + mdm（工作区 `lingbot-depth/` 那份可编辑安装：
-`pip install -e lingbot-depth --no-deps`，**必须加 `--no-deps`**，否则它会把 torch 降级）。
-Jetson（aarch64）**不用装 —— 也装不上 —— xFormers**（官方没有 ARM 轮子）：单样本推理自动走
-内置的 B=1 旁路（与上游嵌套张量路径数学等价，加载模型时日志会提示），不要为此去源码编译。
+`pip install -e lingbot-depth --no-deps`，保留目标平台中已经兼容的 Torch）。
+在没有 xformers 的 Jetson 环境，单样本推理走 B=1 兼容实现。加载与推理各有日志，可分别核对。
 权重首次从 HF 下载（`huggingface.co` 不可达时自动走 `config.LINGBOT_HF_ENDPOINT` 镜像）；
 源码目录被删/挪走会报 `No module named 'mdm.model'` —— 放回原路径，或重新 `pip install -e`。
 缺依赖时勾选会自动回弹并在日志里给出安装指引（不会崩）。模型与推理参数在 `config.py` 的

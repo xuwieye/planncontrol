@@ -294,6 +294,8 @@ class MainWindow(QMainWindow):
         self._build_status_bar()
         self._build_backend()
         self._wire()
+        self.stitch_panel.combo_lingbot_device.currentIndexChanged.connect(
+            self._save_lingbot_device_setting)
         self._load_settings()
         from ui.widgets.wheel_guard import install_wheel_guard
         install_wheel_guard()
@@ -2453,10 +2455,11 @@ class MainWindow(QMainWindow):
         if not folder:
             return
         settings = StitchSettings.from_params(self.stitch_panel.settings())
+        lingbot_device = str(self.stitch_panel.settings().get("lingbot_device") or "auto")
         runner = self._stitch_runner_for(settings)
 
         def job():
-            runner.ensure_lingbot([index])
+            runner.ensure_lingbot([index], device=lingbot_device)
             from calib import lingbot
 
             data = lingbot.load_cloud(folder)
@@ -2507,12 +2510,13 @@ class MainWindow(QMainWindow):
         indices = [int(value) for value in (last.get("indices") or [])]
         poses = last.get("poses") if last.get("mode") == "registered" else None
         source = "lingbot" if enabled else "raw"
+        lingbot_device = str(self.stitch_panel.settings().get("lingbot_device") or "auto")
         anchor = next(iter((last.get("variants") or {}).values()), None)
         voxel = None if anchor is None else float(anchor.get("voxel_m") or 0.0)
 
         def job():
             if source == "lingbot":
-                runner.ensure_lingbot(indices)
+                runner.ensure_lingbot(indices, device=lingbot_device)
             return runner.merge(handeye, indices, poses=poses, source=source, voxel_m=voxel)
 
         worker = StitchWorker(runner, job, parent=self)
@@ -2680,6 +2684,12 @@ class MainWindow(QMainWindow):
     # 参数值保存在项目 JSON；这里只记连接参数和用户选择的配置路径。
     def _load_settings(self) -> None:
         settings = QSettings("d405_handeye", "d405_handeye")
+        lingbot_device = str(settings.value("stitch/lingbot_device", config.LINGBOT_DEVICE) or
+                             config.LINGBOT_DEVICE).lower()
+        if lingbot_device not in {"auto", "cpu", "cuda"}:
+            lingbot_device = config.LINGBOT_DEVICE
+        self.stitch_panel.combo_lingbot_device.setCurrentIndex(
+            max(0, self.stitch_panel.combo_lingbot_device.findData(lingbot_device)))
         ip = str(settings.value("robot/ip", "") or "")
         port = int(settings.value("robot/port", 0) or 0)
         if ip:
@@ -2696,6 +2706,10 @@ class MainWindow(QMainWindow):
         settings = QSettings("d405_handeye", "d405_handeye")
         settings.setValue("robot/ip", ip)
         settings.setValue("robot/port", int(port))
+
+    def _save_lingbot_device_setting(self, _index: int = -1) -> None:
+        device = str(self.stitch_panel.combo_lingbot_device.currentData() or config.LINGBOT_DEVICE)
+        QSettings("d405_handeye", "d405_handeye").setValue("stitch/lingbot_device", device)
 
     # ============================================================ ⑤ 基准点云配准与法兰轨迹
     def _do_reference_tcp_load(self, params: dict, quiet: bool = False) -> None:

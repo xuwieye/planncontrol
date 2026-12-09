@@ -73,6 +73,11 @@ class LiveModel:
             points=points*scale@Rotation.from_euler('xyz',rpy).as_matrix().T+xyz
             self.meshes[link.get('name')]=points[faces]
 
+    def tcp_linear_speed(self,joint_deg,joint_speed_deg_s,tcp):
+        """Estimate TCP speed in mm/s from the encoder angles and velocities."""
+        _,_,_,jacobian,_=self.arm.fk(np.deg2rad(joint_deg),jacobian=True,tool=tcp)
+        return 1000.*float(np.linalg.norm(jacobian@np.deg2rad(joint_speed_deg_s)))
+
     def geometry(self,q,tcp_mm_deg,tool):
         q=np.deg2rad(np.asarray(q,float));t=np.eye(4);transforms={self.base:t.copy()};chain=[np.zeros(3)]
         for i,(origin,axis,active) in enumerate(self.arm.steps):

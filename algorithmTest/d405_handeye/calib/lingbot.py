@@ -35,6 +35,7 @@ from __future__ import annotations
 import gc
 import json
 import os
+import threading
 import time
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Sequence, Tuple
@@ -99,6 +100,70 @@ def model_loaded() -> bool:
     return bool(_MODEL_CACHE)
 
 
+def _is_jetson() -> bool:
+    """识别 Jetson，避免 ``auto`` 把大模型加载到共享内存 GPU。"""
+    if Path("/etc/nv_tegra_release").is_file():
+        return True
+    try:
+        model = Path("/proc/device-tree/model").read_text(
+            encoding="utf-8", errors="ignore").replace("\x00", "").lower()
+    except OSError:
+        return False
+    return "nvidia" in model and "jetson" in model
+
+
+def _resolve_device(device: Optional[str], torch) -> str:
+    """Use CPU for Jetson's implicit ``auto`` selection; CUDA remains explicit."""
+    wanted = str(device or config.LINGBOT_DEVICE or "auto")
+    if wanted != "auto":
+        return wanted
+    if _is_jetson():
+        return "cpu"
+    return "cuda" if torch.cuda.is_available() else "cpu"
+
+
+def _infer_depth(model, image, depth, intrinsics, resolution_level: int,
+                 *, on_log: Optional[Callable[[str, str], None]] = None):
+    """Run one depth prediction without allocating autograd state."""
+    import torch
+
+    finished = threading.Event()
+    started = time.monotonic()
+
+    def report_elapsed():
+        while not finished.wait(30.0):
+            elapsed = time.monotonic() - started
+            if on_log is not None:
+                on_log("INFO", f"LingBot 推理仍在运行（已用时 {elapsed:.0f}s · "
+                       f"device={getattr(model, 'device', 'unknown')} · "
+                       f"level={resolution_level}）")
+
+    reporter = threading.Thread(target=report_elapsed, name="lingbot-inference-status", daemon=True)
+    if on_log is not None:
+        on_log("INFO", f"LingBot 开始推理（device={getattr(model, 'device', 'unknown')} · "
+               f"level={resolution_level}）")
+        reporter.start()
+    try:
+        with torch.inference_mode():
+            return model.infer(image, depth_in=depth, intrinsics=intrinsics,
+                               resolution_level=resolution_level)
+    finally:
+        finished.set()
+        if reporter.is_alive():
+            reporter.join(timeout=1.0)
+
+
+def _resolution_level(requested: Optional[int], device_type: str) -> int:
+    """Keep GPU quality settings and use the configured lower Jetson CPU budget."""
+    if requested is not None:
+        value = requested
+    elif _is_jetson() and device_type == "cpu":
+        value = getattr(config, "LINGBOT_JETSON_CPU_RESOLUTION_LEVEL", 3)
+    else:
+        value = config.LINGBOT_RESOLUTION_LEVEL
+    return min(9, max(1, int(value)))
+
+
 def _ensure_batch1_nested_block(*, on_log: Optional[Callable[[str, str], None]] = None) -> bool:
     """无 xformers 时给 ``NestedTensorBlock`` 装 **B=1 旁路**（aarch64 装不了 xformers）。
 
@@ -147,9 +212,7 @@ def get_model(*, on_log: Optional[Callable[[str, str], None]] = None,
     import torch
     from mdm.model.v2 import MDMModel
 
-    wanted = str(device or config.LINGBOT_DEVICE or "auto")
-    if wanted == "auto":
-        wanted = "cuda" if torch.cuda.is_available() else "cpu"
+    wanted = _resolve_device(device, torch)
     key = f"{config.LINGBOT_MODEL}@{wanted}"
     cached = _MODEL_CACHE.get(key)
     if cached is not None:
@@ -276,17 +339,14 @@ def refine_sample(sample_dir, *, overwrite: bool = False,
     depth_t = torch.from_numpy(depth_m).unsqueeze(0).to(torch_device)
     intr_t = _intrinsics_tensor(intr, width, height, torch_device)
 
-    base_level = int(resolution_level if resolution_level is not None
-                     else config.LINGBOT_RESOLUTION_LEVEL)
-    base_level = min(9, max(1, base_level))
+    base_level = _resolution_level(resolution_level, torch_device.type)
     levels = [base_level] + [level for level in
                              (base_level - 2, base_level - 4, base_level - 6) if level >= 1]
     output = None
     level_used = base_level
     for attempt, level in enumerate(levels):
         try:
-            output = mdl.infer(image_t, depth_in=depth_t, intrinsics=intr_t,
-                               resolution_level=level)
+            output = _infer_depth(mdl, image_t, depth_t, intr_t, level, on_log=on_log)
             level_used = level
             break
         except Exception as exc:  # noqa: BLE001 - 先判是不是可重试的显存类错误

@@ -53,6 +53,9 @@ def context(w):
         'execution_mode':getattr(service.config,'execution_mode','stop_at_points'),
         'canfd_frequency_hz':getattr(service.config,'canfd_frequency_hz',200),
         'canfd_interpolate_points':getattr(service.config,'canfd_interpolate_points',True),
+        'canfd_low_follow':getattr(service.config,'canfd_low_follow',False),
+        'canfd_sample_startup_geometry':getattr(service.config,'canfd_sample_startup_geometry',True),
+        'canfd_plan_jerk_enabled':getattr(service.config,'canfd_plan_jerk_enabled',True),
         'requested_blend_percent':getattr(service.config,'blend_percent',0),
         'lookahead_requested_s':getattr(service.config,'lookahead_s',0.),
         'effective_blend_percent':(getattr(service.config,'blend_percent',0)
@@ -193,13 +196,20 @@ def format_record(record):
             mode=application.get(d.get('force_run_speed_application'),'力控擦拭速度')
             lines.append(f'{mode}：{effective}%')
     direct_canfd=d['execution_mode']=='canfd_stream' and d.get('canfd_interpolate_points') is False
+    startup_geometry=d.get('canfd_sample_startup_geometry',True)
     if d['execution_mode']=='canfd_stream':
-        hz=d['canfd_frequency_hz'];ms=1000//hz;follow_name='高跟随' if hz==200 else '低跟随'
+        reference_hz=d['canfd_frequency_hz']
+        hz=reference_hz if direct_canfd or d.get('canfd_low_follow') else 200
+        ms=1000//hz;follow_name='高跟随' if hz==200 else '低跟随'
         targets=('点间插值关闭；进场后每周期一个原目标；速度百分比用于动态上限。' if direct_canfd else
                  '保留原目标和顺序，五次C2曲线；速度百分比用于时间规划。')
-        lines.append(f'执行方式：CANFD {hz}Hz{follow_name}；{targets}'
+        lines.append(f'执行方式：CANFD 规划{reference_hz}Hz、实际发送{hz}Hz{follow_name}；{targets}'
             f'原生绝对定时{ms}ms发送，trajectory_mode=0/radio=0。'
             '使用独立UDP实际反馈；发送迟到、间隔异常、反馈超时停止，不追赶补发、不自动重试。')
+        lines.append('启动几何采样：'+('开启。' if startup_geometry else '关闭，进场仅查端点，保留奇异位检查。'))
+        if not direct_canfd:
+            lines.append('轨迹 jerk 限制：'+('开启。' if d.get('canfd_plan_jerk_enabled',True)
+                else '关闭；实际进场仍限制 jerk。'))
     elif d['execution_mode']=='teach_replay':
         lines.append('执行方式：示教式连续；保留原关节目标，五次C2曲线和共享切向；重新检查新曲线；5ms整段预载。'
             '所选速度只用于时间规划，复现倍率100%；不使用交融r、64点批次或逐点等待。')
@@ -209,10 +219,12 @@ def format_record(record):
         'r>0允许略过中间点；接收成功不等于实测到位，原逐点路径检查不验证交融过渡。')
     if d.get('last_connected_summary') is not None:
         lines.append('连续连接汇总：'+json.dumps(d['last_connected_summary'],ensure_ascii=False,default=str))
-    lines.append('预规划：每次核对原始点直发动态上限、进场和原目标间路径。全部通过后才准备发点。'
+    lines.append(('预规划：每次核对原始点直发动态上限、进场和原目标间路径。全部通过后才准备发点。'
+        if startup_geometry else '预规划：核对原始点直发动态上限和进场端点。原目标间连线不做几何采样。')
         if direct_canfd else
-        '预规划：每次重新生成插值时间规划，不读写计划或检查缓存，不逐样本检查内部曲线；实际起点→首点进场单独检查，'
-        '原目标关节范围和实时反馈监视保留。全部样本准备到主机内存后透传。'
+        ('预规划：每次重新生成插值时间规划，不逐样本检查内部曲线。'
+        +('单独采样检查进场。' if startup_geometry else '进场几何仅查两端。')
+        +'原目标关节范围和实时反馈监视保留。全部样本准备到主机内存后透传。')
         if d['execution_mode']=='canfd_stream' else
         '预规划：连续曲线规划、模型采样检查和整段上传完成后才启动；不是点击后立即运动。'
         if d['execution_mode']=='teach_replay' else
