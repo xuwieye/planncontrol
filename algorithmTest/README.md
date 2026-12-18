@@ -1,6 +1,8 @@
 # algorithmTest
 
-D405 / 七轴机械臂的采集、手眼标定、点云配准、轨迹编辑、离线逆解和执行验证模块。适用于在独立运行环境中开发和验证算法，以及在具备标定、模型和授权的现场将轨迹交给控制器。
+Gemini 336L / D405 与七轴机械臂的采集、手眼标定、点云配准、轨迹编辑、离线逆解和执行验证模块。适用于在独立运行环境中开发和验证算法，以及在具备标定、模型和授权的现场将轨迹交给控制器。
+
+默认使用 Gemini 336L。沿用 D405 时请在启动前设置 `CLEANBOT_WRIST_CAMERA=d405`。更换相机或安装位置后需要重新标定。④支持按点位采图，⑤支持单帧和多视角可见区配准，⑧支持[视觉观测、力控纠偏及检测报告](d405_handeye/docs/VISUAL_SERVO.md)。
 
 ## 目录
 
@@ -13,7 +15,7 @@ D405 / 七轴机械臂的采集、手眼标定、点云配准、轨迹编辑、�
 
 1. 准备所用平台的 Python 环境、Qt 运行环境、所需 SDK 和本地模型文件，见 [安装说明](docs/INSTALL.zh-CN.md)。
 2. 在 `algorithmTest` 目录运行 `python d405_handeye/main.py`。应用打开后默认处于等待状态。已有几何轨迹时，可直接在⑥导入并离线验证。
-3. 从 D405 采集到轨迹交接的完整步骤见 [操作手册](docs/USER_GUIDE.zh-CN.md)。
+3. 从末端相机采集到轨迹交接的完整步骤见 [操作手册](docs/USER_GUIDE.zh-CN.md)。
 4. 开发、维护和移植时参阅 [架构与算法](docs/ARCHITECTURE.zh-CN.md) 和 [文件格式与项目迁移](docs/DATA_FORMATS.zh-CN.md)。
 5. 专题说明见 [④ LingBot 优化云与 Orin GPU 排查](docs/LINGBOT_ORIN.zh-CN.md)、[⑥ 配准复用逆解与并行通道](docs/REGISTRATION_IK_REUSE.zh-CN.md) 和 [⑧ CANFD 规划与发送](d405_handeye/docs/CANFD_STREAM.md)。
 

@@ -43,7 +43,7 @@ for _stream in ("stdout", "stderr"):
 
 def parse_args(argv=None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="D405 手眼标定工具（界面骨架阶段）",
+        description="末端相机手眼标定与点云工具",
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
     parser.add_argument("-v", "--verbose", action="store_true",

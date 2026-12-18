@@ -111,10 +111,10 @@ class ReferencePanel(QWidget):
     def _build_files(self) -> None:
         self._files = Section(
             "输入与输出",
-            hint="D405 拼接云必须是机器人基座系；参考云和导入的轨迹必须属于同一个数采坐标系。")
+            hint="支持④的 Base 拼接云或单帧 scan.json。未绑定手眼的单帧使用④当前选中的标定结果。")
         latest = reference.discover_latest_merged()
         self.edit_source = self._path_row(
-            self._files, "D405 源云", str(latest or ""), "cloud")
+            self._files, "现场点云", str(latest or ""), "cloud")
         self.edit_reference = self._path_row(
             self._files, "数采基准云 / Mesh", str(config.REFERENCE_CLOUD), "reference")
         self.edit_poly = self._path_row(
@@ -221,16 +221,41 @@ class ReferencePanel(QWidget):
                                            config.REFERENCE_REG_VOXEL_M * 1000.0, " mm")
         self.spin_global_distance = self._dspin(
             5.0, 200.0, config.REFERENCE_REG_GLOBAL_DISTANCE_M * 1000.0, " mm")
+        self.spin_coarse_normal = self._dspin(2.0, 150.0, config.REFERENCE_REG_NORMAL_RADIUS_M * 1000.0, " mm")
+        self.spin_coarse_feature = self._dspin(4.0, 200.0, config.REFERENCE_REG_FEATURE_RADIUS_M * 1000.0, " mm")
         self.spin_ransac = QSpinBox(self._registration_card)
         self.spin_ransac.setRange(1000, 2_000_000)
         self.spin_ransac.setSingleStep(10_000)
         self.spin_ransac.setValue(int(config.REFERENCE_REG_RANSAC_ITER))
         self.spin_ransac.setFixedWidth(112)
         self._registration_card.add_row("粗配准体素", self.spin_reg_voxel)
+        self._registration_card.add_row("粗配准法向半径", self.spin_coarse_normal)
+        self._registration_card.add_row("FPFH 特征半径", self.spin_coarse_feature)
         self._registration_card.add_row("全局对应距离", self.spin_global_distance)
         self._registration_card.add_row("RANSAC 上限", self.spin_ransac)
 
-        self.chk_source_roi = QCheckBox("配准只使用 D405 裁剪盒内点", self._registration_card)
+        fine = QWidget(self._registration_card)
+        grid = QGridLayout(fine)
+        grid.setContentsMargins(0, 4, 0, 0)
+        for col, text in enumerate(('精配准', '体素 mm', '法向 mm', '对应 mm', '迭代')):
+            grid.addWidget(QLabel(text, fine), 0, col)
+        self.fine_spins = []
+        for i, stage in enumerate(reference.RegistrationSettings().fine_stages(), start=1):
+            grid.addWidget(QLabel(f'第 {i} 级', fine), i, 0)
+            values = (stage.voxel_m * 1000., stage.normal_radius_m * 1000., stage.distance_m * 1000.)
+            distance_widgets = [self._dspin(.1, 100., value, '') for value in values]
+            iterations = QSpinBox(fine)
+            iterations.setRange(1, 500)
+            iterations.setValue(stage.max_iter)
+            row = [*distance_widgets, iterations]
+            for column, widget in enumerate(row, start=1):
+                widget.setFixedWidth(61)
+                grid.addWidget(widget, i, column)
+            self.fine_spins.append(row)
+        self.fine_controls = fine
+        self._registration_card.body.addWidget(fine)
+
+        self.chk_source_roi = QCheckBox("配准只使用现场裁剪盒内点", self._registration_card)
         self.chk_source_roi.setChecked(False)
         self._registration_card.body.addWidget(self.chk_source_roi)
 
@@ -587,7 +612,7 @@ class ReferencePanel(QWidget):
             value = QFileDialog.getExistingDirectory(self, "选择输出目录", start)
         else:
             if kind == "cloud":
-                filters = "点云 (*.npz *.xyz *.txt *.csv *.ply *.pcd);;所有文件 (*)"
+                filters = "现场点云和④单帧 (*.npz *.xyz *.txt *.csv *.ply *.pcd scan.json);;所有文件 (*)"
             elif kind == "reference":
                 filters = "点云和 Mesh (*.npz *.xyz *.txt *.csv *.ply *.pcd *.obj *.stl *.off);;所有文件 (*)"
             elif kind == "json":
@@ -676,8 +701,14 @@ class ReferencePanel(QWidget):
             "reference_sampling": self.combo_reference_sampling.currentData(),
             "reference_voxel_mm": self.spin_reference_voxel.value(),
             "voxel_mm": self.spin_reg_voxel.value(),
+            "normal_radius_mm": self.spin_coarse_normal.value(),
+            "feature_radius_mm": self.spin_coarse_feature.value(),
             "global_distance_mm": self.spin_global_distance.value(),
             "ransac_iter": self.spin_ransac.value(),
+            "icp_voxels_mm": [stage[0].value() for stage in self.fine_spins],
+            "icp_normal_radii_mm": [stage[1].value() for stage in self.fine_spins],
+            "icp_scales_mm": [stage[2].value() for stage in self.fine_spins],
+            "icp_iterations": [stage[3].value() for stage in self.fine_spins],
             "manual_config_path": self.edit_manual_config.text().strip(),
             "use_manual_alignment": self.chk_manual_alignment.isChecked(),
             "manual_pose_mm_deg": [spin.value() for spin in self.manual_spins],
@@ -731,6 +762,9 @@ class ReferencePanel(QWidget):
         self._trajectory_card.setEnabled(not self._busy)
         self.combo_reference_sampling.setEnabled(not busy)
         self.spin_reference_voxel.setEnabled(not busy and self.combo_reference_sampling.currentData() == "manual")
+        for control in (self.spin_reg_voxel, self.spin_coarse_normal, self.spin_coarse_feature,
+                        self.spin_global_distance, self.spin_ransac, self.fine_controls):
+            control.setEnabled(not busy)
         for widget in (self.btn_load, self.btn_register, self.btn_generate, self.btn_export,
                        self.btn_save_poly, self.btn_manual_load, self.btn_manual_save,
                        self.btn_roi_save, self.btn_roi_load):
@@ -759,14 +793,17 @@ class ReferencePanel(QWidget):
         reference_description = (f"Mesh {len(target['xyz']):,} 顶点 / {len(triangles):,} 三角面"
                                  if triangles is not None else f"基准 {len(target['xyz']):,} 点")
         self.lbl_reference_sampling.hide()
+        views = len(source.get('views') or ())
+        source_type = '④单帧已转 Base' if source.get('single_view_transform') is not None else '现场 Base 点云'
+        evidence = f' · 深度视角 {views}/{source["expected_views"]}' if source.get('expected_views') else ''
         self.lbl_files.setText(
-            f"D405 {len(source['xyz']):,} 点（{source['unit']}） · "
+            f"{source_type} {len(source['xyz']):,} 点（{source['unit']}）{evidence} · "
             f"{reference_description}（{target['unit']}） · "
             f"轨迹 {sum(len(item) for item in self._paths_ref)} 点/{len(self._paths_ref)} 段")
         self.combo_view.setCurrentIndex(0)
         self.matrix_text.clear()
         self.trajectory_table.set_rows([])
-        self.set_progress(100, "文件加载完成；可框 D405 源云 ROI，或直接自动配准")
+        self.set_progress(100, "文件加载完成。可框选现场工件，或直接配准")
         self.set_busy(False)
         self._refresh_view()
 
@@ -805,9 +842,33 @@ class ReferencePanel(QWidget):
         weak = not reference.registration_fit_passed(metric)
         prefix = (result.get("registration_reused") or
                   ("配准完成但贴合较弱，请调 ROI 并检查叠加" if weak else "配准完成"))
-        self.set_progress(100, f"{prefix}：中位 {metric.get('median_mm', 0):.2f} mm · "
-                          f"P90 {metric.get('p90_mm', 0):.2f} mm · "
-                          f"10mm内 {metric.get('within_10mm', 0)*100:.1f}%")
+        if metric.get('kind') == 'visible_point_to_mesh':
+            def mm(key):
+                value = metric.get(key)
+                return '—' if value is None else f'{value:.2f}'
+
+            reverse = metric.get('reverse_coverage') or {}
+            theoretical = reverse.get('theoretical_visible_area_fraction')
+            visibility = f'{theoretical:.1%}' if theoretical is not None else '未知（仅用点云支持）'
+            reverse_fit = reverse.get('visible_within_10mm')
+            coverage = (f'可见区 10 mm 内覆盖 {reverse_fit:.1%}' if reverse_fit is not None
+                        else f'已观测区 10 mm 内覆盖 {reverse.get("within_10mm", 0):.1%}')
+            gaps = ''
+            if theoretical is not None:
+                gaps = (f"\n视野外或自遮挡 {reverse.get('outside_view_or_self_occluded_area_fraction', 0):.1%} · "
+                        f"缺深度 {reverse.get('visible_missing_depth_area_fraction', 0):.1%} · "
+                        f"深度不一致 {reverse.get('visible_depth_disagreement_area_fraction', 0):.1%}")
+            self.lbl_reference_sampling.setVisible(True)
+            self.lbl_reference_sampling.setText(
+                f"现场点→Mesh · Median / P90 / P95 {mm('median_mm')} / {mm('p90_mm')} / {mm('p95_mm')} mm\n"
+                f"模板理论可见 {visibility} · 实际观测 {reverse.get('observed_area_fraction', 0):.1%} · "
+                f"未知 {reverse.get('unknown_area_fraction', 1):.1%}\n"
+                f"{coverage} · 几何秩 {metric.get('geometry_rank', 0)}/6{gaps}")
+            self.set_progress(100, f"{prefix} · Point-to-Mesh · 有效评价 {metric.get('count', 0):,} 点")
+        else:
+            self.set_progress(100, f"{prefix}：中位 {metric.get('median_mm', 0):.2f} mm · "
+                              f"P90 {metric.get('p90_mm', 0):.2f} mm · "
+                              f"10mm内 {metric.get('within_10mm', 0)*100:.1f}%")
         self.combo_view.setCurrentIndex(self.combo_view.findData("overlay"))
         self.set_busy(False)
         self._refresh_view()
@@ -1121,7 +1182,10 @@ class ReferencePanel(QWidget):
             self.lbl_view.setText("尚未得到 T_base←reference")
             return
         aligned = np.asarray(self._registration["reference_aligned"])
-        if sampled is not None:
+        visibility = self._registration.get('reference_visible_aligned')
+        if mode == 'overlay' and visibility is not None:
+            aligned = np.asarray(visibility).reshape(-1, 3)
+        elif sampled is not None:
             aligned = reference.transform_points(sampled, self._registration["T_base_from_reference"])
         source_used_raw = self._registration.get("source_points_used")
         if source_used_raw is None:
@@ -1135,7 +1199,8 @@ class ReferencePanel(QWidget):
                 points = reference.transform_points(points, motion)
         ids = np.concatenate([np.zeros(len(source_used), np.int32), np.ones(len(aligned), np.int32)])
         self.cloud.set_cloud(points, None, ids, fit=True,
-                             note="样本1=D405 · 样本2=" + ("配准用采样基准" if sampled is not None else "基准"),
+                             note="样本1=现场点云 · 样本2=" + ("Mesh 实测覆盖区域" if mode == 'overlay' and visibility is not None
+                                                            else "配准用采样基准" if sampled is not None else "基准"),
                              frame="base")
         if mode == "flange":
             if self._trajectory is None:

@@ -132,6 +132,9 @@ class CompactExecution(QtWidgets.QWidget):
         self.frequency_note=QtWidgets.QLabel();self.frequency_note.setWordWrap(True)
         frequency_row.addWidget(self.frequency_note,1)
         self.canfd_frequency.currentIndexChanged.connect(self.frequency_changed)
+        from .canfd_observe import CanfdObserve
+        self.canfd_observe=CanfdObserve(self)
+        layout.addWidget(self.canfd_observe)
         ahead=QtWidgets.QHBoxLayout();layout.addLayout(ahead)
         ahead.addWidget(QtWidgets.QLabel('预规划窗口（秒）'))
         self.lookahead=QtWidgets.QDoubleSpinBox();self.lookahead.setRange(0,600);self.lookahead.setDecimals(2)
@@ -502,6 +505,7 @@ class CompactExecution(QtWidgets.QWidget):
 
     def sync(self):
         if hasattr(self,'force_controls'):self.force_controls.sync()
+        self.canfd_observe.sync()
         w=self.window;idle=not w.normal_busy;program=w.service.program
         pending=self.panel.pending_ik if program is None else None
         self._sync_execution_phases(program)

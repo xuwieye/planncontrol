@@ -16,6 +16,8 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Callable, Optional
 
+from camera import OPENCV_DISTORTION
+
 
 class PreviewDetector:
     """ChArUco 检出 + 叠加图（Qt-free，在工作线程里跑）。
@@ -70,7 +72,8 @@ class PreviewDetector:
         import numpy as np
 
         coeffs = [float(v) for v in (intr.get("coeffs") or [])]
-        coeffs = coeffs[:5] if len(coeffs) >= 5 else [0.0] * 5
+        if intr.get("model") != OPENCV_DISTORTION or len(coeffs) not in (5, 8):
+            coeffs = coeffs[:5] if len(coeffs) >= 5 else [0.0] * 5
         fingerprint = (
             float(intr["fx"]), float(intr.get("fy", 0.0)),
             float(intr.get("ppx", 0.0)), float(intr.get("ppy", 0.0)),

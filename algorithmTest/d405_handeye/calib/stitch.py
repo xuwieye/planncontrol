@@ -47,6 +47,7 @@ import numpy as np
 import config
 from calib import cloud, lingbot, register
 from calib.dataset import atomic_write_json
+from camera import same_wrist_camera
 from utils import transforms, units
 
 #: 会话目录名前缀（``scan_20260923_160012``）
@@ -347,11 +348,17 @@ class ScanWriter:
         不记的话，以后想重算点云（改步长、改体素、重新取色）就只能回头去找当时的内参，
         而 ``preview/`` 是随时可清的临时目录。
         """
-        if not camera_meta or self.meta.get("camera"):
+        if not camera_meta:
+            return
+        recorded = self.meta.get("camera")
+        if (recorded or self.count_samples()) and not same_wrist_camera(recorded, camera_meta):
+            raise StitchError("相机与本拼接会话不一致，请新建拼接会话再采图")
+        if recorded:
             return
         intr = camera_meta.get("color_intrinsics") or {}
         size = camera_meta.get("color") or {}
         self.update_meta(camera={
+            "backend": camera_meta.get("backend"),
             "device": camera_meta.get("device"),
             "serial": camera_meta.get("serial"),
             "firmware": camera_meta.get("firmware"),
@@ -406,7 +413,7 @@ class ScanWriter:
         :raises OSError: 拷盘失败（磁盘满、源文件被删）—— 由调用方转成失败原因
         """
         folder = self.samples_dir / f"{SAMPLE_PREFIX}{int(index):03d}"
-        folder.mkdir(parents=True, exist_ok=True)
+        folder.mkdir(parents=True, exist_ok=False)
         for source, name in copies:
             shutil.copy2(Path(source), folder / name)
         # **最后写** scan.json：它是"这个样本有效"的唯一标志
@@ -454,7 +461,7 @@ class StitchRunner:
         self._emit("sample", data)
 
     # ---------------------------------------------------------------- 位姿
-    def read_flange_pose(self) -> Tuple[Optional[List[float]], Optional[List[float]]]:
+    def read_flange_pose(self, *, strict=False) -> Tuple[Optional[List[float]], Optional[List[float]]]:
         """读**法兰**位姿 + 关节角（``auto_zero_tool`` 时先切零工具系、读完立刻恢复）。"""
         if self.robot is None:
             return None, None
@@ -468,9 +475,13 @@ class StitchRunner:
                 raise StitchError(f"切换零工具系失败：{exc}")
         try:
             state = self.robot.get_state()
+            if strict and state.get("alarm") != []:
+                raise StitchError("回读法兰位姿时机械臂报警")
             pose = [float(value) for value in (state.get("pose") or [])] or None
             joints = [float(value) for value in (state.get("joint") or [])] or None
         except Exception as exc:  # noqa: BLE001 - 读位姿失败只影响这一个样本
+            if strict:
+                raise StitchError(f"回读法兰位姿失败：{exc}") from exc
             self._log("WARN", f"回读位姿失败（{exc}）—— 本样本没有位姿，不能参与拼接")
             pose, joints = None, None
         finally:
@@ -478,6 +489,8 @@ class StitchRunner:
                 try:
                     self.robot.restore_tool_frame(previous)
                 except Exception as exc:  # noqa: BLE001
+                    if strict:
+                        raise StitchError(f"恢复工具系 {previous} 失败：{exc}") from exc
                     self._log("WARN", f"恢复工具系 {previous} 失败（不影响已经读到的位姿）：{exc}")
         return pose, joints
 
@@ -492,7 +505,7 @@ class StitchRunner:
         return cloud.median_depth(paths)
 
     def capture_once(self, pose: Optional[Sequence[float]] = None,
-                     joints: Optional[Sequence[float]] = None) -> Dict:
+                     joints: Optional[Sequence[float]] = None, *, sequence=None, waypoint=None) -> Dict:
         """就地采一个点位（不动机械臂）：抓彩色+深度 → 点云 → 落盘。
 
         :raises StitchError: 抓图/深度/点云/存盘这类硬失败
@@ -502,7 +515,7 @@ class StitchRunner:
         frames = max(1, int(self.settings.frames_per_pose))
 
         # ---------------------------------------------------------- 静止检查
-        if self.settings.settle_check and self.robot is not None:
+        if sequence is None and self.settings.settle_check and self.robot is not None:
             self._state(f"{label}：静止检查 …")
             try:
                 settled = self.robot.wait_until_settled(*self.settings.settle)
@@ -515,15 +528,20 @@ class StitchRunner:
 
         # ---------------------------------------------------------- 抓图（彩色 + 深度）
         self._state(f"{label}：抓彩色 + 深度（连抓 {frames} 帧）")
-        try:
-            captured = self.camera.capture(frames, save_extra=("depth",), align=False)
-        except Exception as exc:  # noqa: BLE001 - 相机问题没得救
-            raise StitchError(f"抓图失败：{exc}") from exc
-
+        if sequence is not None:
+            number, target = waypoint
+            captured, pose, joints, checks = sequence.capture_stationary(number, target, frames)
+        else:
+            try:
+                captured = self.camera.capture(frames, save_extra=("depth",), align=False)
+            except Exception as exc:
+                raise StitchError(f"抓图失败：{exc}") from exc
         meta = captured.get("meta") or {}
         color_files = [Path(str(item)) for item in (captured.get("files") or [])]
         depth_files = [Path(str(item)) for item in
                        ((captured.get("extra") or {}).get("depth") or [])]
+        if sequence is not None and (len(color_files) != frames or len(depth_files) != frames):
+            raise StitchError("自动采图彩色帧或深度帧不完整")
         if not color_files:
             raise StitchError("抓图返回了 0 张彩色图")
         if not depth_files:
@@ -536,7 +554,7 @@ class StitchRunner:
         self.writer.set_camera(meta)
 
         # ---------------------------------------------------------- 位姿（法兰）
-        read_pose, read_joints = self.read_flange_pose() if self.robot is not None else (None, None)
+        read_pose, read_joints = self.read_flange_pose() if self.robot is not None and sequence is None else (None, None)
         pose_sdk = read_pose or ([float(value) for value in pose] if pose else None)
         joints_sdk = read_joints or ([float(value) for value in joints] if joints else None)
 
@@ -605,6 +623,9 @@ class StitchRunner:
                 "depth_stats": info["depth_stats"],
             },
             "camera": {
+                "backend": meta.get("backend"),
+                "serial": meta.get("serial"),
+                "device": meta.get("device"),
                 "color": meta.get("color"),
                 "color_intrinsics": meta.get("color_intrinsics"),
                 "streams": meta.get("streams"),
@@ -615,6 +636,14 @@ class StitchRunner:
             "note": ("" if pose_sdk else
                      "没有位姿（机械臂未连接/读失败）：本样本只能单独看点云，不能参与拼接"),
         }
+        if sequence is not None:
+            sequence.gate()
+            if not info["points"]:
+                raise StitchError("未获得有效点云，请检查深度范围")
+            payload.update(source="auto_waypoint", waypoint_index=number,
+                           capture_checks=checks,
+                           target_joint_deg=list(target), speed_percent=sequence.speed,
+                           note=f"自动点位 {number}")
         try:
             folder = self.writer.save_sample(index, payload, copies)
         except Exception as exc:  # noqa: BLE001 - 写盘失败没得救
@@ -623,14 +652,15 @@ class StitchRunner:
         self._push_sample({
             "index": int(index), "status": "ok" if pose_sdk else "warn",
             "points": int(info["points"]), "pose": pose_sdk, "folder": str(folder),
-            "message": payload["note"],
+            "message": payload["note"], "color_path": str(folder / color_files[0].name),
         })
         self._log("INFO", f"{label} 完成：{info['points']:,} 点"
                           f"（{info['color_lookup']} 取色 · 外参 {info['extrinsics_source']}）"
                           + (" · 位姿 " + units.format_pose(list(pose_sdk)).splitlines()[0]
                              if pose_sdk else " · **没有位姿**"))
         return {"index": int(index), "folder": folder, "cloud": info, "pose": pose_sdk,
-                "color": color_files[0], "points": int(info["points"]), "sdk_check": check}
+                "color": color_files[0], "points": int(info["points"]), "sdk_check": check,
+                "camera": payload["camera"]}
 
     # ---------------------------------------------------------------- 拼接
     def available_indices(self) -> List[int]:
@@ -668,6 +698,8 @@ class StitchRunner:
             if not payload.get("flange_matrix"):
                 self._log("WARN", f"{folder.name}：没有法兰位姿 —— 跳过（拼不了）")
                 continue
+            if not same_wrist_camera(self.writer.meta.get("camera"), payload.get("camera")):
+                raise StitchError(f"{folder.name} 的相机与本拼接会话不一致，请检查样本来源")
             if wanted_source == "lingbot":
                 npz = folder / lingbot.LINGBOT_CLOUD_FILE
             else:
@@ -755,6 +787,12 @@ class StitchRunner:
                 "cached": counts.get("cached", 0),
                 "folders": {int(index): str(folder) for index, folder in folders}}
 
+    def _check_handeye(self, handeye: Optional[cloud.Handeye]) -> None:
+        if handeye is None:
+            raise StitchError("没有手眼结果：先在④页选一个带 result.json 的会话")
+        if not same_wrist_camera(self.writer.meta.get("camera"), handeye.camera):
+            raise StitchError("所选手眼结果与本拼接会话的相机不一致，请在③求解并选择同一台相机的标定结果")
+
     def merge(self, handeye: Optional[cloud.Handeye],
               indices: Optional[Sequence[int]] = None, *,
               poses: Optional[Sequence] = None, source: str = "raw",
@@ -770,8 +808,7 @@ class StitchRunner:
         :param source: ``"raw"`` / ``"lingbot"``
         :param announce: 是否往步骤条发「拼接 k/N」状态（切换重渲染时可保持安静）
         """
-        if handeye is None:
-            raise StitchError("没有手眼结果：先在④页选一个带 result.json 的会话")
+        self._check_handeye(handeye)
         wanted_source = "lingbot" if str(source).lower() == "lingbot" else "raw"
         samples = self.load_samples(indices, source=wanted_source)
         if not samples:
@@ -811,8 +848,7 @@ class StitchRunner:
         :param source: ``"raw"`` = 原始云；``"lingbot"`` = LingBot 优化云
             （缺的优化文件先自动生成，见 :meth:`ensure_lingbot`）
         """
-        if handeye is None:
-            raise StitchError("没有手眼结果：先在④页选一个带 result.json 的会话")
+        self._check_handeye(handeye)
         wanted_source = "lingbot" if str(source).lower() == "lingbot" else "raw"
         if wanted_source == "lingbot":
             self.ensure_lingbot(indices)
@@ -881,8 +917,7 @@ class StitchRunner:
             主窗口用它把逐对结果同步打印到终端；``None`` = 不回调。
         :raises StitchError: 缺 open3d / 没给裁剪盒 / 样本不足 / 点太少 / 边全没配上
         """
-        if handeye is None:
-            raise StitchError("没有手眼结果：先在④页选一个带 result.json 的会话")
+        self._check_handeye(handeye)
         if roi_mm is None:
             raise StitchError("配准拼接：先在④页框一个**裁剪盒**——配准只用框里的点，"
                               "不框的话桌面/背景会把 ICP 带偏")

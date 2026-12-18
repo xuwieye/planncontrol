@@ -364,7 +364,7 @@ class GuiService:
                 'restriction_audit':details.get('restriction_audit'),**scope}
 
     def execute(self, *, operator_confirmed=False, controller_identity_confirmed=False, on_point=None,
-                auto_preflight=False, request_epoch=None, expected_selection=None):
+                auto_preflight=False, request_epoch=None, expected_selection=None, visual_servo=None):
         epoch=self.stop_epoch if request_epoch is None else request_epoch
         with self.guard:
             self._idle();self._check_execution_selection(expected_selection)
@@ -377,6 +377,9 @@ class GuiService:
             if program is None or self.path is None:raise RobotError('请先导入已审核的关节程序')
             path=self.path;phase_index=self.execution_phase_index
             scope={} if phase_index is None else {'phase_index':phase_index}
+            if visual_servo is not None:
+                from .canfd_observe import observe_options
+                scope['visual_servo']=observe_options(self.config.execution_mode,visual_servo)
             client = self.require()
             self.run_cancel = threading.Event()
             if self.stop_epoch!=epoch:
@@ -399,7 +402,7 @@ class GuiService:
                 self.busy = False
 
     def execute_checked(self, *, operator_confirmed=False,controller_identity_confirmed=False,on_point=None,
-                        expected_selection=None,expected_stop_epoch=None):
+                        expected_selection=None,expected_stop_epoch=None,visual_servo=None):
         """One click, one full audit inside the guarded client before dispatch.
 
         No cached check result is accepted. The client reopens the source bundle,
@@ -416,7 +419,7 @@ class GuiService:
             epoch=self.stop_epoch;self.run_cancel=threading.Event()
         return self.execute(operator_confirmed=operator_confirmed,
             controller_identity_confirmed=controller_identity_confirmed,on_point=on_point,
-            auto_preflight=True,request_epoch=epoch,expected_selection=selection)
+            auto_preflight=True,request_epoch=epoch,expected_selection=selection,visual_servo=visual_servo)
 
     def _return_config(self, digest, allow_motion=False):
         return replace(self.config,approved_program_sha256=digest,allow_motion=allow_motion,

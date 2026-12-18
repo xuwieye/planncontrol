@@ -580,7 +580,10 @@ class CaptureRunner:
         files = [Path(str(item)) for item in (captured.get("files") or [])]
         if not files:
             return {"ok": False, "fatal": True, "reason": "抓图返回了 0 个文件"}
-        self.writer.set_camera(captured.get("meta"))
+        try:
+            self.writer.set_camera(captured.get("meta"))
+        except ValueError as exc:
+            return {"ok": False, "fatal": True, "reason": str(exc)}
 
         # ---------------------------------------------------------- 检测
         self._state(f"{label}：ChArUco 检测 + PnP")

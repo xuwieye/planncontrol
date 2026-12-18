@@ -18,6 +18,7 @@
   ``HKCU\\Software\\d405_handeye``）。
 """
 
+import os
 from pathlib import Path
 
 # ============================================================ 路径
@@ -49,7 +50,15 @@ BOARD_JSON = BOARDS_DIR / "mini" / "mini_6x5_sq16_mk12p5_DICT_5X5_100.json"
 ROBOT_IP = "192.168.200.1"
 ROBOT_PORT = 8080
 
-# ============================================================ D405（本机直插）
+# ============================================================ 末端相机（本机 USB）
+GEMINI_BACKEND = "gemini336l"
+CAMERA_BACKEND = os.environ.get("CLEANBOT_WRIST_CAMERA", GEMINI_BACKEND).strip().lower()
+if CAMERA_BACKEND not in (GEMINI_BACKEND, "d405"):
+    raise ValueError("CLEANBOT_WRIST_CAMERA 必须是 gemini336l 或 d405")
+CAMERA_NAME = "Gemini 336L" if CAMERA_BACKEND == GEMINI_BACKEND else "D405"
+GEMINI_SERIAL = os.environ.get("CLEANBOT_GEMINI_SERIAL", "").strip()
+
+# D405 兼容模式的流规格。
 #: 抓图链路（2026-09-21 起）：D405 直插本机 USB，GUI 与相机**同进程** —— 直接
 #: ``import pyrealsense2`` 开流抓图（不起子进程、不走 ssh/scp）。
 #: 前置条件：GUI 所用环境（conda ``work``）已装 pyrealsense2（见 requirements.txt）。
@@ -195,11 +204,14 @@ REFERENCE_BASE_POSITION = REFERENCE_ROOT / "base_position_compensation.json"
 
 # 全局 FPFH + RANSAC 的体素与特征半径。数采云约 1mm、D405 云约几 mm，10mm 体素用于
 # 跨传感器粗配准；之后再用 30/15/7mm 的 point-to-plane ICP 逐级收细。
-REFERENCE_REG_VOXEL_M = 0.010
-REFERENCE_REG_NORMAL_RADIUS_M = 0.025
-REFERENCE_REG_FEATURE_RADIUS_M = 0.050
-REFERENCE_REG_GLOBAL_DISTANCE_M = 0.030
-REFERENCE_REG_ICP_SCALES_M = (0.030, 0.015, 0.007)
+REFERENCE_REG_VOXEL_M = 0.008
+REFERENCE_REG_NORMAL_RADIUS_M = 0.020
+REFERENCE_REG_FEATURE_RADIUS_M = 0.040
+REFERENCE_REG_GLOBAL_DISTANCE_M = 0.025
+# 每级精配准的对应距离、体素和法向半径独立于 FPFH。
+REFERENCE_REG_ICP_SCALES_M = (0.015, 0.007, 0.004)
+REFERENCE_REG_ICP_VOXELS_M = (0.004, 0.002, 0.0015)
+REFERENCE_REG_ICP_NORMAL_RADII_M = (0.012, 0.007, 0.005)
 REFERENCE_REG_MAX_ITER = 80
 REFERENCE_REG_RANSAC_ITER = 100_000
 REFERENCE_REG_RANSAC_CONFIDENCE = 0.999

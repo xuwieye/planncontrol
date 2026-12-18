@@ -500,9 +500,14 @@ class RealManClient:
         # Conservative timeout, not a claim to predict the vendor's jerk profile.
         return max(self.config.point_timeout_s,2.5*max(durations)+10)
 
-    def execute_program(self,path,*,confirm_hardware=False,on_point=None,cancel_event=None,phase_index=None):
+    def execute_program(self,path,*,confirm_hardware=False,on_point=None,cancel_event=None,phase_index=None,
+                        visual_servo=None):
         phase_scope={} if phase_index is None else {'phase_index':phase_index}
         if not confirm_hardware or not self.config.allow_motion:raise RobotError('Hardware motion is disabled; explicit config and call authorization are both required')
+        observation={}
+        if visual_servo is not None:
+            from .canfd_observe import observe_options
+            observation['visual_servo']=observe_options(self.config.execution_mode,visual_servo)
         if not self.motion_lock.acquire(blocking=False):raise RobotError('Another motion is already running')
         self.cancelled.clear()
         def cancelled():return self.cancelled.is_set() or (cancel_event is not None and cancel_event.is_set())
@@ -539,7 +544,7 @@ class RealManClient:
                     started=True
                 if self.config.execution_mode=='canfd_stream':
                     from .canfd_stream import execute
-                    execute(self,program,checked,path,cancelled,on_point,mark_started,validated_bundle=bundle)
+                    execute(self,program,checked,path,cancelled,on_point,mark_started,validated_bundle=bundle,**observation)
                 elif self.config.execution_mode in ('controller_program','teach_replay'):
                     from .controller_program import execute
                     execute(self,program,checked,path,cancelled,on_point,mark_started)

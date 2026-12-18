@@ -472,6 +472,26 @@ class ArmClient:
                 "关节运动 movej",
             )
 
+    def scan_idle(self) -> bool:
+        with self._lock:
+            self._require()
+            status = self._arm.rm_get_arm_current_trajectory()
+            self._check(status["return_code"], "采图运动状态")
+            return status["trajectory_type"] == 0
+
+    def scan_movej(self, joints, speed, cancelled) -> None:
+        """One nonblended waypoint. The scan worker verifies actual arrival."""
+        with self._lock:
+            self._require()
+            if len(joints) != self._dof or self._dof != 7 or not 1 <= speed <= 10:
+                raise RobotError("点位数量或速度不正确")
+            if not self.scan_idle() or cancelled.is_set():
+                raise RobotError("采图已取消或机械臂不空闲")
+            self._check(self._arm.rm_movej(joints, speed, 0, 0, 0), "采图关节运动")
+            if cancelled.is_set():
+                self.stop_now()
+                raise RobotError("采图已停止")
+
     def joint_step(self, joint_num: int, step_deg: float, speed: int) -> None:
         """单关节相对步进，**阻塞到到位**。
 

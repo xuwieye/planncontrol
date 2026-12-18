@@ -189,6 +189,8 @@ class BoardWindow(HardwareWindow):
         p=state.get('motion_progress')
         if p:
             if p.get('execution_mode')=='canfd_stream':
+                if hasattr(self,'compact') and 'visual_servo' in p:
+                    self.compact.canfd_observe.feedback(p['visual_servo'])
                 stage=p.get('stage')
                 if stage=='planning_continuous_curve':
                     self.progress.setText('CANFD：正在重新计算时间规划并核对实际起点，不读写缓存；尚未运动。')
@@ -431,6 +433,11 @@ class BoardWindow(HardwareWindow):
         self._diagnostic('READ_ONLY_GATE_REPORT',action,trigger=trigger)
 
     def failure(self,name,error):
+        if hasattr(self,'compact'):
+            if name in ('执行','执行配置'):
+                self.compact.canfd_observe.report.failed()
+            elif name=='真实力控擦拭':
+                self.compact.force_controls.visual_report.failed()
         if name == CONTACT_IK_ACTION:
             getattr(self, '_worker_errors', {}).pop(name, None)
             self.compact.force_controls.status.setText(str(error))
@@ -467,13 +474,16 @@ class BoardWindow(HardwareWindow):
         super().execute()
 
     def _submit_checked_execution(self,identified,stop_epoch):
-        try:self.configure()
+        try:
+            self.configure()
+            options=self.compact.canfd_observe.options() if hasattr(self,'compact') else {}
         except Exception as error:self.failure('执行配置',str(error));return
         selection=self.service.execution_selection
         self._diagnostic('MOTION_ACTION_REQUESTED','执行',trigger='点击执行：先自动预检，通过后运动')
         self.submit('执行',lambda:self.service.execute_checked(
             operator_confirmed=True,controller_identity_confirmed=identified,expected_selection=selection,
-            expected_stop_epoch=stop_epoch,on_point=lambda phase,index,state:self.point_signal.emit(phase,index,state)))
+            expected_stop_epoch=stop_epoch,on_point=lambda phase,index,state:self.point_signal.emit(phase,index,state),
+            **options))
 
     def precheck(self):
         if self.service.start_return is not None:
@@ -481,6 +491,11 @@ class BoardWindow(HardwareWindow):
         super().precheck()
 
     def success(self,name,data):
+        if hasattr(self,'compact'):
+            if name=='执行':
+                self.compact.canfd_observe.report.result(data.get('connected_summary'))
+            elif name=='真实力控擦拭':
+                self.compact.force_controls.visual_report.result(data)
         if name == CONTACT_IK_ACTION:
             self.compact.force_controls.rebuild_result = data
             return
@@ -600,7 +615,9 @@ class BoardWindow(HardwareWindow):
         if name in ('执行','回起点'):
             self._last_motion_point=None;self._last_motion_feedback=None;self._last_entry_audit=None
         self._diagnostic('OPERATION_SUBMITTED',name,dispatch='worker_pending',trigger='submit')
-        if name=='执行' and hasattr(self,'compact'):self.compact.live_view.begin_run()
+        if name=='执行' and hasattr(self,'compact'):
+            self.compact.live_view.begin_run()
+            self.compact.canfd_observe.begin()
         result=super().submit(name,operation,stop)
         if name=='执行':
             index=self.service.execution_phase_index
@@ -623,6 +640,8 @@ class BoardWindow(HardwareWindow):
 
     def finished(self,thread,worker,stop):
         super().finished(thread,worker,stop)
+        if worker.name=='执行' and hasattr(self,'compact'):
+            self.compact.canfd_observe.finish()
         if worker.name == CONTACT_IK_ACTION:
             self.compact.force_controls.finish_rebuild()
         self.activity_changed.emit()
@@ -767,6 +786,7 @@ class TrajectoryPanel(QtWidgets.QWidget):
         self.service.clear_program()
         self.pending_geometry=None
         self.pending_ik=dict(path=Path(path),report_sha256=report_digest,signature=signature,view=view,points=report['points'],
+                             cloud_bound=bool((report.get('point_cloud_check') or {}).get('asset_sha256')),
                              result_path=Path(path),worker=None,skip_sampled_path=False)
         w=self.window
         for check in (w.confirm,w.station_confirm,w.identity_confirm,w.air_confirm):
@@ -873,7 +893,8 @@ class TrajectoryPanel(QtWidgets.QWidget):
                 or ik.report_path!=pending['path'] or digest(pending['path'])!=pending['report_sha256']):
             raise ValueError('⑥轨迹或逐点逆解结果已更新，请重新送⑧')
         path=export(pending['path'],self.data_root,skip_sampled_path=True)
-        self.window.import_path(path)
+        with self.compact.canfd_observe.loading_preview(pending['report_sha256']):
+            self.window.import_path(path)
         if self.service.path!=path.resolve() or self.service.program['phases']!=pending['view']['phases']:
             raise ValueError('⑧未成功加载本次关节轨迹，请查看日志')
         self.window.progress.setText('已加载关节程序。本轨迹的完整路径检查已关闭。')
@@ -934,7 +955,11 @@ class TrajectoryPanel(QtWidgets.QWidget):
         self.window.update_buttons()
 
     def _load_checked_preview(self,authoring):
-        authoring.send()
+        from cleanbot_hardware.editor_program import digest
+        try:report_sha256=digest(authoring.ik_panel.report_path)
+        except (OSError,TypeError,ValueError):report_sha256=None
+        with self.compact.canfd_observe.loading_preview(report_sha256):
+            authoring.send()
         if self.service.program is None:
             self.window.progress.setText(authoring.note.text())
         else:
