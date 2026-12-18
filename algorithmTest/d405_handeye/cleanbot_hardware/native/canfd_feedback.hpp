@@ -130,6 +130,7 @@ struct Feedback {
     const ContactPolicy *contact_policy=nullptr;
     const restrictions::Guard *restriction_guard=nullptr;
     std::atomic<bool> *contact_released=nullptr;
+    std::atomic<int64_t> *visual_contact=nullptr;
     ContactStatus contact;
     int64_t force_meta[9]{};
     RejectedForceFrame rejected_force;
@@ -139,12 +140,13 @@ struct Feedback {
              std::atomic<double>*z_limit=nullptr,std::atomic<int>*z_sign=nullptr,const double *transform=nullptr,
              const EncoderPose *encoder_model=nullptr,const ContactPolicy *policy=nullptr,
              std::atomic<bool> *released=nullptr,const double *axis_limits=nullptr,
-             const restrictions::Guard *restrictions=nullptr):
+             const restrictions::Guard *restrictions=nullptr,std::atomic<int64_t>*visual_stamp=nullptr):
         samples(q),count(total),tolerance(tol),sent(commands),origin(start),
         force_mode(poses!=nullptr),reference_poses(poses),max_force(force),max_torque(torque),max_offset(offset),max_tilt(tilt),
         check_force_axes(axis_limits!=nullptr),
         force_z_limit(z_limit),force_z_sign(z_sign),readback_transform(transform),
-        encoder(encoder_model),contact_policy(policy),restriction_guard(restrictions),contact_released(released){
+        encoder(encoder_model),contact_policy(policy),restriction_guard(restrictions),contact_released(released),
+        visual_contact(visual_stamp){
         if(check_force_axes)std::copy_n(axis_limits,3,force_axis_limits);
         in_addr parsed{};if(inet_pton(AF_INET,address,&parsed)!=1)return;
         ip=parsed.s_addr;socket=dup(fd);if(socket<0)return;
@@ -271,6 +273,11 @@ struct Feedback {
                 std::copy_n(details,9,force_meta);
             }
             stamp=received;status=kind;++sequence;}
+        // verified stays latched through brief contact losses. Never use
+        // that latch alone as permission to advance an optical correction.
+        if(visual_contact)visual_contact->store(kind==4 && force_check_active && contact_policy &&
+            contact.verified && contact.stable_since &&
+            received-contact.stable_since>=contact_policy->settle_ns ? received : 0);
         receipt.store(received);
         if(contact_policy && contact.verified)contact_released->store(true);
     }

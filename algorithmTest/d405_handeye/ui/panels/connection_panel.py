@@ -234,8 +234,8 @@ class ConnectionPanel(QWidget):
 
         # ------------------------------------------------------ 相机预览
         camera = Section(
-            "相机预览（本机 D405）",
-            hint="抓图链路：GUI 进程内直接 import pyrealsense2（无子进程 / ssh / scp）；每次抓图开流 + 预热约 1 秒",
+            f"相机预览（{config.CAMERA_NAME}）",
+            hint="相机通过本机 USB 接入，每次抓图会开流并等待预热。",
         )
 
         self.btn_cam_probe = QPushButton("检测相机", camera)

@@ -15,9 +15,11 @@ python d405_handeye/main.py
 
 `setup_local_models.py` 将随模块提供的 RM75 模型和检查表复制到当前应用的 `motion_data/`，并写出与当前规划器、模型摘要绑定的 `planner_manifest.json`。同一份文件可重复安装，存在不同版本时脚本会提示。现场使用前核对实机型号、安装变换、工具与环境模型。
 
+默认的 `CLEANBOT_WRIST_CAMERA=gemini336l` 使用 Gemini 336L，可设置 `CLEANBOT_GEMINI_SERIAL` 指定序列号。D405 用户请在启动前设置 `CLEANBOT_WRIST_CAMERA=d405`。切换相机后请重新核对③手眼标定和相机安装。
+
 ## 真机与原生模块
 
-1. 根据平台安装 `d405_handeye/requirements-hardware.txt`。D405 需要 RealSense 驱动和 USB 权限，RealMan SDK 需与控制器及本机构建匹配。
+1. 根据平台安装 `d405_handeye/requirements-hardware.txt`。Gemini 336L 使用 Orbbec SDK v2 的 `pyorbbecsdk2` 包，导入名为 `pyorbbecsdk`。D405 使用 RealSense 驱动。请按平台配置 USB 权限和 RealMan SDK。
 2. Linux 上需要 CANFD 或关节力位透传时，安装支持 C++17 的编译器，运行 `bash scripts/build_native.sh`。构建会产生平台专用的 `libcanfd_stream.so`。可用 `--with-test-stub` 额外构建测试替身。
 3. 若要做含 SDK 的本地运动学分析，在离线回归前安装同版本 RealMan SDK。测试中的 SDK 算法调用可在无控制器的环境运行。
 4. 在①页配置控制器地址或导航控制台地址，在⑤页选择站位、参考点云和对应项目。导航控制台是独立进程。LingBot 深度优化需要同一环境中的兼容 Torch、LingBot `mdm` 包及权重，见 [LingBot 安装与 GPU 排查](LINGBOT_ORIN.zh-CN.md)。ROS 只读状态桥需要 ROS 2 的 `rclpy` 与 `sensor_msgs`。

@@ -262,6 +262,10 @@ def motion_checks(rows, X):
 
 
 def evaluate(calibration, session, settings=None, *, provenance=None):
+    from camera import same_wrist_camera
+
+    if not same_wrist_camera(calibration.get('camera'), (session.get('meta') or {}).get('camera')):
+        raise ValidationError('验证会话与手眼结果的相机不一致，请选用同一台相机采集的数据')
     settings = (settings or ValidationSettings()).checked()
     X = rigid(calibration['X'], 'X')
     observations = []

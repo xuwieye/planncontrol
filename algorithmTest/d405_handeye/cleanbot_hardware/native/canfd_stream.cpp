@@ -28,6 +28,7 @@ static int64_t now_ns() {
     return int64_t(t.tv_sec)*1000000000LL+t.tv_nsec;
 }
 #include "canfd_feedback.hpp"
+#include "visual_servo.hpp"
 struct Context {
     std::atomic<bool> cancel{false}, settled{false};
     std::atomic<bool> force_contact_released{false}, force_endpoint_verified{false};
@@ -44,6 +45,8 @@ struct Context {
     cb_udp::ContactPolicy force_contact;
     cb_udp::EncoderPose force_encoder;
     std::unique_ptr<cb_udp::restrictions::Guard> force_restrictions;
+    std::unique_ptr<cb_visual::Servo> visual;
+    std::atomic<int64_t> visual_contact{0};
 };
 static void max_store(std::atomic<int64_t>& p,int64_t v) {p.store(std::max(p.load(),v));}
 static constexpr int64_t slow_motion_period=100000000;
@@ -60,6 +63,30 @@ void cb_force_release_contact(void *p){
     if(!c.force_contact.target)c.force_contact_released.store(true);
 }
 int cb_force_contact_released(void *p){return static_cast<Context *>(p)->force_contact_released.load()?1:0;}
+// Optional ABI4 extension. Disabled unless explicitly configured before UDP.
+int cb_visual_configure(void *p,const double *maps,int64_t rows,int64_t prefix,const double *bounds,
+                        const double *velocity,const double *acceleration,const double *jerk){
+    if(!p)return -1;
+    auto &c=*static_cast<Context *>(p);
+    if(c.udp || c.run_origin.load() || c.visual || !c.force_contact.target)return -2;
+    try{
+        auto servo=std::make_unique<cb_visual::Servo>();
+        if(!servo->configure(maps,rows,prefix,bounds,velocity,acceleration,jerk))return -1;
+        c.visual=std::move(servo);
+    }catch(...){return -3;}
+    return 0;
+}
+int cb_visual_update(void *p,int64_t stamp,const double *offset){
+    auto c=static_cast<Context *>(p);
+    if(!c || !c->visual)return -1;
+    return c->visual->update(stamp,offset,now_ns());
+}
+int cb_visual_read(void *p,double *out,int64_t *index){
+    auto c=static_cast<Context *>(p);
+    if(!c || !c->visual || !out || !index)return -1;
+    for(int attempt=0;attempt<64;++attempt)if(c->visual->applied.get(*index,out))return 0;
+    return -2;
+}
 int cb_force_set_contact_timeout(void *p,int64_t timeout){
     if(timeout<=0)return -1;
     static_cast<Context *>(p)->force_contact_timeout.store(timeout);return 0;
@@ -173,7 +200,7 @@ void cb_stats(void *p,int64_t *out) {
 }
 int cb_udp_start(void *p,int fd,const char *ip,const float *samples,int64_t count,double tolerance) {
     auto &c=*static_cast<Context *>(p);
-    if(c.udp || fd<0 || !samples || count<2 || !(tolerance>0))return -1;
+    if(c.visual || c.udp || fd<0 || !samples || count<2 || !(tolerance>0))return -1;
     try{c.udp=new cb_udp::Feedback(fd,ip,samples,count,tolerance,&c.sent,&c.run_origin);}
     catch(...){return -2;}
     if(c.udp->socket<0){delete c.udp;c.udp=nullptr;return -3;}return 0;
@@ -191,11 +218,12 @@ static int start_force_feedback(void *p,int fd,const char *ip,const float *sampl
     }else if(!(force>0) || !std::isfinite(force))return -1;
     for(int64_t i=0;i<count*6;++i)if(!std::isfinite(poses[i]))return -1;
     const bool native_contact=c.force_contact.target>0.;
+    if(c.visual && (!native_contact || c.visual->count!=count))return -1;
     if(c.force_restrictions && !native_contact)return -1;
     try{c.udp=new cb_udp::Feedback(fd,ip,samples,count,.1,&c.sent,&c.run_origin,poses,force,torque,offset,tilt,
         &c.force_z_limit,&c.force_z_sign,c.normalize_force_feedback?c.force_readback_transform:nullptr,
         native_contact?&c.force_encoder:nullptr,native_contact?&c.force_contact:nullptr,&c.force_contact_released,axis_limits,
-        c.force_restrictions.get());}
+        c.force_restrictions.get(),c.visual?&c.visual_contact:nullptr);}
     catch(...){return -2;}
     if(c.udp->socket<0){delete c.udp;c.udp=nullptr;return -3;}return 0;
 }
@@ -246,6 +274,8 @@ int cb_udp_read_rejected_force_frame(void *p,double *out,int64_t *meta){
 // Codes: 0=endpoint confirmed;1=cancel;2=late;3=gap;4=SDK error;
 // 5=feedback watchdog;6=endpoint timeout;7=invalid input;11=contact timeout;
 // 12=force monitor heartbeat watchdog (independent from native UDP liveness).
+// 13=visual/contact timeout;14=corrected joint bound or dynamics;
+// 15=corrected target in restricted geometry;16=invalid visual offset.
 static int run_common(void *p,void *function,void *handle,const float *samples,int64_t count,
            int64_t period,int64_t late,int64_t min_gap,int64_t max_gap,
            int64_t watchdog,int64_t settle_timeout,const ForceMode *force) {
@@ -257,6 +287,8 @@ static int run_common(void *p,void *function,void *handle,const float *samples,i
        late!=period/2 || min_gap!=period/2 || max_gap!=period*18/10 || watchdog<=0 || settle_timeout<=0) return 7;
     // Prefault and validate before motion. Not a hard realtime guarantee.
     for(int64_t i=0;i<count*7;++i) if(!std::isfinite(samples[i])) return 7;
+    if(c.visual && (!force || !c.udp || !c.udp->contact_policy || c.udp->samples!=samples ||
+                    c.visual->count!=count || c.visual->first_body || c.sent.load()))return 7;
     if(force){
         if(force->flag!=0 || force->sensor!=1 || force->mode!=1 || force->trajectory_mode!=0 || force->radio!=0)return 7;
         for(int i=0;i<6;++i){
@@ -272,6 +304,7 @@ static int run_common(void *p,void *function,void *handle,const float *samples,i
         if(!c.udp || !c.udp->force_mode)return 7;
         const int tool_z_force_motion[]={3,3,4,3,3,3};
         c.udp->limit_tool_z_offset=std::equal(force->control_mode,force->control_mode+6,tool_z_force_motion);
+        if(c.visual && !c.udp->limit_tool_z_offset.load())return 7;
     }
     int old_policy=0; sched_param old_param{};
     pthread_getschedparam(pthread_self(),&old_policy,&old_param);
@@ -375,17 +408,39 @@ static int run_common(void *p,void *function,void *handle,const float *samples,i
         if(force){
             ForceMode frame=*force;frame.follow=period==5000000;
             for(int i=0;i<7;++i)frame.joint[i]=samples[std::min(sample_tick,count-1)*7+i];
+            if(c.visual && sample_tick<count){
+                const int rc=c.visual->prepare(samples,sample_tick,c.force_contact_released.load(),start,
+                    c.visual_contact.load(),period*1.e-9,frame.joint);
+                if(rc){fail(rc);break;}
+                if(c.force_restrictions){
+                    double candidate[7];
+                    std::copy_n(frame.joint,7,candidate);
+                    if(!c.force_restrictions->clear(candidate)){fail(cb_visual::collision);break;}
+                }
+                // Preserve the deadline and cancellation checks even when
+                // the configured camera/brush geometry was expensive.
+                if(c.cancel.load()){result=1;break;}
+                if(c.udp->error.load()){fail(10);break;}
+                if(c.visual->invalid.load()){fail(cb_visual::bad_input);break;}
+                start=now_ns();gap=previous?start-previous:0;
+                max_store(c.max_late,start-due);
+                if(previous)max_store(c.max_gap,gap);
+                if(start-due>late){fail(2);break;}
+                if(previous && gap>max_gap){fail(3);break;}
+            }
             code=reinterpret_cast<ForceSend>(function)(handle,frame);
         }else code=send(handle,mode);
         c.sdk_code.store(code);
         max_store(c.max_send,now_ns()-start);
         if(code) {result=4;break;}
         if(force){
+            if(c.visual && sample_tick<count)c.visual->commit(sample_tick);
             if(sample_tick<count)c.sent.store(sample_tick+1);
             else {c.holds.fetch_add(1);++endpoint_holds;}
             // Until a real force/Cartesian monitor releases contact, send only
             // the first reference; tangential progression cannot start early.
-            if(c.force_contact_released.load())++force_tick;
+            if(c.force_contact_released.load() && (!c.visual || force_tick<c.visual->prefix ||
+               c.visual->started))++force_tick;
         }else{
             if(tick<count)c.sent.fetch_add(1);
             else {c.holds.fetch_add(1);++endpoint_holds;}

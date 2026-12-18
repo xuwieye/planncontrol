@@ -21,13 +21,20 @@ def parser() -> argparse.ArgumentParser:
     latest = rr.discover_latest_merged()
     cli = argparse.ArgumentParser(
         description="D405/base 拼接云 ↔ 数采基准云配准，并生成法兰几何轨迹")
-    cli.add_argument("--source", default=str(latest or ""), help="D405 merged.npz/PLY/XYZ")
+    cli.add_argument("--source", default=str(latest or ""), help="Base 点云或④单帧 scan.json")
+    cli.add_argument("--handeye", help="未绑定手眼的④单帧所用 result.json")
     cli.add_argument("--reference", default=str(config.REFERENCE_CLOUD), help="数采基准点云")
     cli.add_argument("--trajectory", default=str(config.REFERENCE_TRAJECTORY), help="基准系 .poly")
     cli.add_argument("--output", default=str(config.REFERENCE_OUTPUT_ROOT), help="输出目录")
     cli.add_argument("--source-unit", choices=("auto", "m", "mm"), default="auto")
     cli.add_argument("--reference-unit", choices=("auto", "m", "mm"), default="auto")
     cli.add_argument("--voxel-mm", type=float, default=config.REFERENCE_REG_VOXEL_M * 1000.0)
+    cli.add_argument("--normal-radius-mm", type=float)
+    cli.add_argument("--feature-radius-mm", type=float)
+    cli.add_argument("--icp-voxels-mm", type=float, nargs='+')
+    cli.add_argument("--icp-normal-radii-mm", type=float, nargs='+')
+    cli.add_argument("--icp-scales-mm", type=float, nargs='+')
+    cli.add_argument("--icp-iterations", type=int, nargs='+')
     cli.add_argument("--global-distance-mm", type=float,
                      default=config.REFERENCE_REG_GLOBAL_DISTANCE_M * 1000.0)
     cli.add_argument("--ransac-iter", type=int, default=config.REFERENCE_REG_RANSAC_ITER)
@@ -63,9 +70,15 @@ def main(argv=None) -> int:
     trajectory_path = None if args.matrix_only else args.trajectory
     data = rr.load_inputs(args.source, args.reference, trajectory_path,
                           source_unit=args.source_unit,
-                          reference_unit=args.reference_unit)
+                          reference_unit=args.reference_unit, handeye_path=args.handeye)
     settings = rr.RegistrationSettings.from_params({
         "voxel_mm": args.voxel_mm,
+        "normal_radius_mm": args.normal_radius_mm,
+        "feature_radius_mm": args.feature_radius_mm,
+        "icp_voxels_mm": args.icp_voxels_mm,
+        "icp_normal_radii_mm": args.icp_normal_radii_mm,
+        "icp_scales_mm": args.icp_scales_mm,
+        "icp_iterations": args.icp_iterations,
         "global_distance_mm": args.global_distance_mm,
         "ransac_iter": args.ransac_iter,
     })

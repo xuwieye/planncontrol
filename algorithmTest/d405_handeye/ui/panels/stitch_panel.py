@@ -53,6 +53,7 @@ from PyQt5.QtWidgets import (
 
 import config
 from ui.widgets.cloud_view import COLOR_MODES, CloudView
+from ui.panels.stitch_positions import PositionEditor
 from ui.widgets.image_view import ImageView
 from ui.widgets.pose_table import PoseTable
 from ui.widgets.section import Section, hint_label
@@ -121,6 +122,8 @@ class StitchPanel(QWidget):
 
         #: 采集/拼接进行中（锁设置与按钮；3D 视图的交互永远可用）
         self._busy = False
+        self._dragging = False
+        self._auto_running = False
         #: 3D 里现在显示的是不是「演示数据」（切换点云来源时不该把它重渲染掉）
         self._demo_active = False
         #: 样本序号 -> 表格行号（重试/失败要落在同一行上）
@@ -229,13 +232,30 @@ class StitchPanel(QWidget):
         self._settings.body.addWidget(self.chk_settle)
 
         self._settings.body.addWidget(hint_label(
-            "本页不自动走位：用手拖示教（①页）或②页的运动能力摆位，停稳后逐点采集"
+            "手动采集请先停稳。自动采图请逐点记录，结束拖动后打开「点位 / 自动采图」核对顺序。"
         ))
 
     # ============================================================ 操作
     def _build_run(self) -> None:
         # 说明交给按钮 tooltip 与下面那行步骤文字（卡片矮一点，好让实时预览一屏可见）
         self._run = Section("操作")
+
+        self.btn_mark_position = QPushButton("记录当前点位")
+        self.btn_positions = QPushButton("点位 / 自动采图 (0)")
+        self.btn_mark_position.setToolTip("停稳后读取当前七轴关节角，追加到采图队列。不会移动或采图。")
+        self.btn_positions.setToolTip("查看、排序、保存和读取机械臂点位，确认后逐点自动采图。")
+        teach = QHBoxLayout()
+        teach.addWidget(self.btn_mark_position)
+        teach.addWidget(self.btn_positions)
+        self._run.body.addLayout(teach)
+        self.position_editor = PositionEditor(self)
+        self.btn_mark_position.clicked.connect(self.position_editor.mark_current)
+        self.btn_positions.clicked.connect(self.position_editor.show_editor)
+        self.btn_auto_stop = QPushButton("停止自动采图和运动")
+        self.btn_auto_stop.setObjectName("btn_emergency")
+        self.btn_auto_stop.clicked.connect(lambda: self._emit("stitch.auto_stop", "停止自动采图"))
+        self._run.body.addWidget(self.btn_auto_stop)
+        self.btn_auto_stop.hide()
 
         self.btn_capture = QPushButton("采集当前点位", self._run)
         self.btn_capture.setObjectName("btn_primary")
@@ -706,11 +726,25 @@ class StitchPanel(QWidget):
             return
         self._emit("stitch.read_session", "读取拼接会话", session=session)
 
+    def add_position(self, joints) -> None:
+        self.position_editor.add_position(joints)
+        self.set_step(f"已记录第 {len(self.position_editor.rows)} 个机械臂点位", "done")
+
+    def set_auto_running(self, running: bool) -> None:
+        self._auto_running = bool(running)
+        self.set_busy(self._auto_running)
+        self.btn_auto_stop.setVisible(self._auto_running)
+        if running:
+            self.position_editor.hide()
+            self.btn_auto_stop.setFocus(Qt.OtherFocusReason)
+
     def set_busy(self, busy: bool) -> None:
         """采集/拼接进行中：锁住设置与动作按钮（3D 视图的交互不受影响）。"""
-        self._busy = bool(busy)
-        #: 是否正在拖动示教（只影响这两个按钮的可用性）
-        self._dragging = False
+        busy = self._busy = bool(busy or self._auto_running)
+        self.position_editor.set_state(busy, self._dragging)
+        self.btn_positions.setEnabled(not busy)
+        self.btn_mark_position.setEnabled(not busy)
+        self.btn_auto_stop.setEnabled(self._auto_running)
         for widget in (self.combo_calib, self.btn_calib_refresh, self.spin_depth_min,
                        self.spin_depth_max, self.spin_stride, self.spin_voxel,
                        self.spin_frames, self.chk_auto_zero, self.chk_settle,
@@ -722,6 +756,9 @@ class StitchPanel(QWidget):
             widget.setEnabled(not busy)
         self.btn_capture.setEnabled(not busy)
         self.btn_stitch.setEnabled(not busy)
+        self.btn_stitch_registered.setEnabled(not busy)
+        self.btn_export.setEnabled(not busy)
+        self.btn_drag_start.setEnabled(not busy and not self._dragging)
         for button in self.reg_algorithms.buttons():
             button.setEnabled(not busy)
         self.btn_drag_stop.setEnabled(self._dragging)
@@ -729,6 +766,7 @@ class StitchPanel(QWidget):
     def set_dragging(self, dragging: bool) -> None:
         """主窗口切换拖动状态时调用（按钮可用性 + 文字提示）。"""
         self._dragging = bool(dragging)
+        self.position_editor.set_state(self._busy, self._dragging)
         self.btn_drag_start.setEnabled(not self._dragging and not self._busy)
         self.btn_drag_stop.setEnabled(self._dragging)
         self.btn_drag_start.setText("拖动中…" if self._dragging else "开始拖动")

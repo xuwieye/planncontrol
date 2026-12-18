@@ -1,6 +1,9 @@
 """⑧ explicit force execution entry using the verified ⑦ sensor profile."""
 from dataclasses import replace
+import hashlib
+import json
 import math
+from pathlib import Path
 from threading import Event
 
 from PyQt5 import QtCore, QtWidgets
@@ -8,6 +11,7 @@ from PyQt5 import QtCore, QtWidgets
 from cleanbot_hardware.editor_program import SCHEMA as EDITOR_PROGRAM_SCHEMA
 from cleanbot_hardware.force_contact import validate_execution_limits
 from cleanbot_hardware.force_limits import DEFAULT_EXECUTION_LIMITS, DEFAULT_WRENCH_LIMITS
+from .visual_report import VisualReport
 
 
 SIMPLE_ADVANCED_LIMITS = ('max_offset_mm', 'max_tilt_deg', 'contact_timeout_s')
@@ -18,6 +22,7 @@ DEFAULT_WIPING_SPEED = 20
 
 class ForceExecutionControls(QtWidgets.QGroupBox):
     rebuild_progress = QtCore.pyqtSignal(str)
+    visual_feedback = QtCore.pyqtSignal(object)
 
     def __init__(self,compact):
         super().__init__('真实力位混合擦拭 · 使用⑦标定配置');self.compact=compact;self.window=compact.window
@@ -90,8 +95,29 @@ class ForceExecutionControls(QtWidgets.QGroupBox):
         self.simple_target=self.force_field(5.,' N');simple_form.addRow('目标接触力',self.simple_target)
         self.simple_min=self.force_field(1.,' N');simple_form.addRow('允许接触压力下限',self.simple_min)
         self.simple_max=self.force_field(10.,' N');simple_form.addRow('允许接触压力上限',self.simple_max)
-        simple_note=QtWidgets.QLabel('归一接触压力连续 0.2 秒处于允许范围后开始擦拭。工具 Z 按目标力补偿，XY 和姿态沿轨迹参考。')
+        simple_note=QtWidgets.QLabel('归一接触压力连续 0.2 秒处于允许范围后开始擦拭。工具 Z 按目标力补偿，姿态沿轨迹参考。')
         simple_note.setWordWrap(True);simple_form.addRow(simple_note)
+        visual_row=QtWidgets.QHBoxLayout();layout.addLayout(visual_row)
+        visual_row.addWidget(QtWidgets.QLabel('视觉伺服 · Gemini 336L'))
+        self.visual_mode=QtWidgets.QComboBox()
+        self.visual_mode.addItem('关闭（原有方式）','off')
+        self.visual_mode.addItem('仅观测（执行原轨迹）','observe')
+        self.visual_mode.addItem('视觉纠偏（工具 XY）','correct')
+        visual_row.addWidget(self.visual_mode,1)
+        self.visual_note=QtWidgets.QLabel();self.visual_note.setWordWrap(True);layout.addWidget(self.visual_note)
+        self.visual_handeye=QtWidgets.QLineEdit()
+        self.visual_handeye.setPlaceholderText('③ 末端 Gemini 336L 的手眼 result.json')
+        self.visual_browse=QtWidgets.QPushButton('选择手眼结果…')
+        handeye_row=QtWidgets.QHBoxLayout();layout.addLayout(handeye_row)
+        handeye_row.addWidget(self.visual_handeye,1);handeye_row.addWidget(self.visual_browse)
+        self.visual_readout=QtWidgets.QLabel();self.visual_readout.setWordWrap(True)
+        self.visual_readout.setTextFormat(QtCore.Qt.PlainText);layout.addWidget(self.visual_readout)
+        self.visual_report=VisualReport(self,self.window.service,force=True)
+        layout.addWidget(self.visual_report)
+        self.visual_browse.clicked.connect(self.browse_visual_handeye)
+        self.visual_mode.currentIndexChanged.connect(self.visual_changed)
+        self.visual_handeye.textChanged.connect(self.visual_changed)
+        self.visual_feedback.connect(self.show_visual_feedback)
         protection = QtWidgets.QGroupBox('工具坐标力与力矩保护')
         protection_layout = QtWidgets.QGridLayout(protection)
         layout.addWidget(protection)
@@ -254,6 +280,24 @@ class ForceExecutionControls(QtWidgets.QGroupBox):
         simple=self.simple_z_force.isChecked()
         self.frequency.setVisible(stream)
         self.frequency.setEnabled(stream and idle)
+        self.visual_mode.setEnabled(stream and idle)
+        if not stream and self.visual_mode.currentData()!='off':
+            self.visual_mode.setCurrentIndex(0)
+        mode=self.visual_mode.currentData()
+        active=stream and mode!='off'
+        for control in (self.visual_handeye,self.visual_browse):
+            control.setVisible(active)
+            control.setEnabled(active and idle)
+        self.visual_readout.setVisible(active and bool(self.visual_readout.text()))
+        self.visual_report.setVisible(active)
+        self.visual_report.setEnabled(idle)
+        if active:
+            requirements='仅限单接触段、简化 Z 恒力或等效六轴模式 [3,3,4,3,3,3]。需⑥绑定配准云，先关闭①和④相机预览。'
+            effect=('仍会执行真实擦拭，仅显示视觉偏差，不改运动指令。' if mode=='observe' else
+                    '会改变真实工具 XY 指令。控制器继续负责 Z 恒力，视觉失效将停止。请先仅观测核实偏差方向和净空。')
+            self.visual_note.setText(effect+requirements)
+        else:
+            self.visual_note.setText('选择关节力位混合透传可启用视觉伺服。' if not stream else '视觉伺服关闭，按原轨迹擦拭。')
         self.endpoint_position_check.setVisible(stream)
         self.endpoint_position_check.setEnabled(stream and idle)
         self.simple_fields.setVisible(simple)
@@ -273,6 +317,86 @@ class ForceExecutionControls(QtWidgets.QGroupBox):
         path,_=QtWidgets.QFileDialog.getOpenFileName(self,'选择⑦最终执行配置（*_profile.json）',str(self.window.service.data_root/'force_configuration'),'力控执行配置 (*_profile.json);;JSON (*.json)')
         if path:self.profile.setText(path)
 
+    def browse_visual_handeye(self):
+        from config import DATA_ROOT
+        path,_=QtWidgets.QFileDialog.getOpenFileName(self,'选择③ Gemini 336L 手眼标定结果',
+            str(DATA_ROOT),'手眼结果 (result.json)')
+        if path:self.visual_handeye.setText(path)
+
+    def visual_changed(self,*_):
+        self.visual_readout.clear()
+        self.visual_report.clear()
+        self.parameters_changed()
+
+    def visual_options(self,settings):
+        """Snapshot the exact hand-eye bytes for independent verification at execution."""
+        if self.visual_mode.currentData()=='off':
+            return {}
+        from camera import GEMINI_BACKEND
+        from calib.reference_registration import validate_rigid_matrix
+        from cleanbot_hardware.force_wiping import TOOL_Z_FORCE_MOTION
+        import config
+
+        mode=self.visual_mode.currentData()
+        if mode not in ('observe','correct') or self.transport.currentData()!='force_joint_stream':
+            raise ValueError('视觉伺服仅支持关节力位混合透传。')
+        if self._sequence:
+            raise ValueError('视觉伺服仅支持单接触段，请在多段配置中恢复单段。')
+        if tuple(settings.sdk_parameters()['control_mode'])!=TOOL_Z_FORCE_MOTION:
+            raise ValueError('视觉伺服需要简化 Z 恒力或六轴模式 [3,3,4,3,3,3]。')
+        program=self.window.service.program or {}
+        cloud=(program.get('evidence') or {}).get('point_cloud')
+        if (program.get('schema')!=EDITOR_PROGRAM_SCHEMA or not isinstance(cloud,dict)
+                or not cloud.get('path') or not cloud.get('sha256')):
+            raise ValueError('视觉伺服要求导入⑥绑定配准云的关节程序。')
+        host=self.compact.panel.host
+        auto=getattr(getattr(host,'connection_panel',None),'chk_auto_preview',None)
+        stitch=getattr(host,'stitch_panel',None)
+        worker=getattr(host,'camera_worker',None)
+        if ((auto is not None and auto.isChecked()) or (stitch is not None and stitch.live_preview())
+                or getattr(getattr(host,'_live_stream',None),'opened',False)
+                or (worker is not None and worker.pending())):
+            raise ValueError('请关闭①和④相机预览，等待相机释放后再启动视觉伺服。')
+        path=Path(self.visual_handeye.text().strip()).expanduser()
+        if path.name!='result.json' or not path.is_file():
+            raise ValueError('请选择③ Gemini 336L 手眼标定的 result.json。')
+        path=path.resolve()
+        raw=path.read_bytes()
+        result=json.loads(raw)
+        camera=result.get('camera') if isinstance(result,dict) else None
+        if (config.CAMERA_BACKEND!=GEMINI_BACKEND or not isinstance(camera,dict)
+                or camera.get('backend')!=GEMINI_BACKEND or not camera.get('serial')
+                or (config.GEMINI_SERIAL and camera['serial']!=config.GEMINI_SERIAL)):
+            raise ValueError('视觉伺服需要与当前 Gemini 336L 序列号一致的手眼标定结果。')
+        validate_rigid_matrix(result.get('X'),'手眼 X')
+        return {'visual_servo':dict(mode=mode,handeye_path=str(path),handeye_sha256=hashlib.sha256(raw).hexdigest())}
+
+    @QtCore.pyqtSlot(object)
+    def show_visual_feedback(self,data):
+        if not isinstance(data,dict) or data.get('mode')!=self.visual_mode.currentData():
+            return
+        def xy(pair):
+            if not isinstance(pair,(list,tuple)) or len(pair)!=2:
+                return '未知'
+            if not all(isinstance(v,(int,float)) and math.isfinite(v) for v in pair):
+                return '未知'
+            return f'({pair[0]:+.2f}, {pair[1]:+.2f}) mm'
+        age=data.get('age_ms')
+        age_text=f'{age:.0f} ms' if isinstance(age,(int,float)) and math.isfinite(age) else '未知'
+        valid=data.get('valid') is True
+        offset=xy(data.get('offset_tool_mm')) if valid else '未知'
+        applied=xy(data.get('applied_tool_mm'))
+        detail=''
+        if data.get('mode')=='correct':
+            residual=xy(data.get('residual_tool_mm')) if valid else '未知'
+            cap=data.get('cap_mm')
+            detail=f'\n滤波偏差减去指令修正 {residual}'
+            if isinstance(cap,(float,int)) and math.isfinite(cap):
+                detail+=f' · 本段上限 {cap:.2f} mm'
+        self.visual_readout.setText(f'最近视觉反馈 · {"有效" if valid else "无效"} · {data.get("status","")} · 帧龄 {age_text}\n'
+                                    f'工具 XY 偏差 {offset} · 指令修正 {applied}'+detail)
+        self.visual_readout.show()
+
     def describe_profile(self):
         if not self.profile.text().strip():
             self.profile_state.setText('尚未生成/选择执行配置；请到⑦使用官方标定的简化入口。');return
@@ -287,6 +411,7 @@ class ForceExecutionControls(QtWidgets.QGroupBox):
         except Exception as error:self.profile_state.setText(str(error))
 
     def selected_phase_changed(self,*_):
+        self.visual_report.clear()
         self.split_entry.setChecked(False)
         self.update_position_buttons()
         self.update_rebuild_button()
@@ -387,6 +512,7 @@ class ForceExecutionControls(QtWidgets.QGroupBox):
         identity=(w.service.path,w.service.digest)
         if self._digest!=identity:
             self._sequence=()
+            self.visual_mode.setCurrentIndex(0)
             self._digest=identity;self.phase.clear()
             for i,phase in enumerate((w.service.program or {}).get('phases',[])):
                 self.phase.addItem(f'{i+1}. {phase["name"]} · {len(phase["waypoints_deg"])}点（须确认为接触段）',i)
@@ -525,6 +651,7 @@ class ForceExecutionControls(QtWidgets.QGroupBox):
     def run(self):
         w=self.window;host=self.compact.panel.host
         if w.normal_busy or w.service.busy or host.force_panel.owns_controller:return
+        self.visual_report.clear()
         if not self.compact.confirm.isChecked():self.status.setText('请先勾选⑧本次运动确认。');return
         if self.phase.currentIndex()<0:self.status.setText('请明确选择一个接触擦拭段；不默认把进退场用于接触。');return
         if not self.profile.text().strip():self.status.setText('请先选择⑦验证后保存的力传感器配置。');return
@@ -535,6 +662,7 @@ class ForceExecutionControls(QtWidgets.QGroupBox):
             phase=self.phase.currentData();profile=self.profile.text().strip()
             transport=self.transport.currentData();speed=self.wiping_speed.value()
             options={'speed_percent':speed}
+            options.update(self.visual_options(settings))
             if transport=='force_joint_stream':
                 options.update(frequency_hz=self.frequency.currentData(),
                                verify_endpoint_position=self.endpoint_position_check.isChecked())
@@ -542,6 +670,9 @@ class ForceExecutionControls(QtWidgets.QGroupBox):
             entry_speed=self.entry_speed.value();allow_split=self.split_entry.isChecked()
             epoch=w.service.stop_epoch;w.service.run_cancel.clear()
             self.compact.confirm.setChecked(False)
+            self.visual_readout.clear()
+            self.visual_readout.hide()
+            if 'visual_servo' in options:self.visual_report.begin()
             real=host.force_panel.content.visual.real_panel
             real.plot.rows.clear();real.latest=None;real.field.setCurrentIndex(3);real.plot.update()
             self.compact.live_view.begin_run()
@@ -559,6 +690,8 @@ class ForceExecutionControls(QtWidgets.QGroupBox):
                     def sample(row):
                         host.force_panel.window.real_force_sample.emit(row)
                         w.moving_feedback.emit(row['state'])
+                        visual=(row.get('execution') or {}).get('visual_servo')
+                        if visual is not None:self.visual_feedback.emit(visual)
                     cancelled=lambda:service.run_cancel.is_set() or service.stop_epoch!=epoch
                     if sequence:
                         from cleanbot_hardware.force_sequence import execute_sequence
@@ -572,6 +705,7 @@ class ForceExecutionControls(QtWidgets.QGroupBox):
                     client.motion_lock.release()
                     with service.guard:service.busy=False
             if w.submit('真实力控擦拭',operation) is None:
+                self.visual_report.clear()
                 self.compact.live_view.end_run('not_dispatched')
                 self.status.setText('任务未派发；请查看⑧日志中的占用或提交失败原因。未开启力控。');return
             self.status.setText(f'擦拭执行速度 {speed}%；正在核对配置、工具、首点和实测力反馈。')

@@ -179,10 +179,71 @@ class ForceNativeRunner(NativeRunner):
             self.lib.cb_force_set_z_limit.restype=C.c_int
         self._force_frame=None;self._reference_poses=None;self._force_limits=None
         self.native_contact_active=False
+        self._visual_enabled=False
 
     def configure_frequency(self,frequency_hz):
         from .canfd_profile import force_profile
         self.timing=force_profile(frequency_hz)
+
+    def configure_visual_servo(self,maps,prefix,joint_bounds,velocity,acceleration,jerk):
+        """Freeze the Base-metre to joint-degree maps before UDP subscription."""
+        if not all(hasattr(self.lib,name) for name in ('cb_visual_configure','cb_visual_update','cb_visual_read')):
+            raise RobotError('原生内核缺少视觉伺服扩展，未开启纠偏')
+        if (not self.native_contact_active or self.native_feedback_active or self._visual_enabled or
+            self._force_frame is None or tuple(self._force_frame.control_mode)!=(3,3,4,3,3,3)):
+            raise RobotError('视觉纠偏仅支持已配置原生接触保护的工具 Z 恒力、其余轴运动模式，须在 UDP 启动前配置')
+        if type(prefix) is not int or not 0<=prefix<=len(self._reference_poses)-2:
+            raise RobotError('视觉纠偏进场样本数无效')
+        rows=len(self._reference_poses)-prefix
+        def array(value,shape):
+            raw=np.asarray(value)
+            if raw.shape!=shape or raw.dtype.kind not in 'fiu':
+                raise RobotError('视觉伺服映射矩阵或关节边界维度无效')
+            data=np.ascontiguousarray(raw,dtype=np.float64)
+            if not np.isfinite(data).all():raise RobotError('视觉伺服参数必须为有限数')
+            return data
+        coeff=array(maps,(rows,7,3))
+        bounds=array(joint_bounds,(7,2))
+        dynamics=[array(value,(7,)) for value in (velocity,acceleration,jerk)]
+        if np.any(bounds[:,0]>=bounds[:,1]) or any(np.any(d<=0) for d in dynamics):
+            raise RobotError('视觉纠偏关节范围或速度、加速度、jerk 限制无效')
+        ptr=C.POINTER(C.c_double)
+        configure=self.lib.cb_visual_configure
+        configure.argtypes=[C.c_void_p,ptr,C.c_int64,C.c_int64,ptr,ptr,ptr,ptr]
+        self.lib.cb_visual_update.argtypes=[C.c_void_p,C.c_int64,ptr]
+        self.lib.cb_visual_read.argtypes=[C.c_void_p,ptr,C.POINTER(C.c_int64)]
+        with self.guard:
+            if not self.context or configure(self.context,coeff.ctypes.data_as(ptr),rows,prefix,
+                    bounds.ctypes.data_as(ptr),*(d.ctypes.data_as(ptr) for d in dynamics)):
+                raise RobotError('原生视觉纠偏初始化失败，未发送')
+            self._visual_enabled=True
+
+    def update_visual_servo(self,stamp_s,offset_base_m):
+        """Submit an absolute Base offset at capture time, None freezes it."""
+        if not self._visual_enabled:raise RobotError('视觉纠偏未配置')
+        try:
+            if not positive_limit(stamp_s) or stamp_s>=2**63/1e9:raise ValueError
+            stamp=round(stamp_s*1e9)
+            offset=None
+            if offset_base_m is not None:
+                vector=np.asarray(offset_base_m)
+                if vector.shape!=(3,) or vector.dtype.kind not in 'fiu':raise ValueError
+                offset=(C.c_double*3)(*vector)
+        except (TypeError,ValueError,OverflowError):
+            # Latch a native input fault. Losing a worker exception must not
+            # leave the timer chasing the previous optical target.
+            stamp=0;offset=None
+        with self.guard:
+            if not self.context or self.lib.cb_visual_update(self.context,stamp,offset):
+                raise RobotError('视觉采集时间戳或纠偏量无效，Base 绝对偏移上限 1 mm')
+
+    def visual_servo_stats(self):
+        """Last successfully sent reference, including entry in its index."""
+        out=(C.c_double*10)();index=C.c_int64()
+        with self.guard:
+            if not self.context or not self._visual_enabled or self.lib.cb_visual_read(self.context,out,C.byref(index)):
+                raise RobotError('无法读取原生视觉伺服状态')
+        return dict(applied_base_m=list(out[:3]),applied_joint_deg=list(out[3:]),sample_index=index.value)
 
     def bind_sdk(self,arm):
         from Robotic_Arm import rm_robot_interface as sdk

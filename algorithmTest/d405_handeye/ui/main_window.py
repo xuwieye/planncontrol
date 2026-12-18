@@ -63,8 +63,10 @@ from ui.widgets.safety_dialog import SafetyDialog
 from ui.widgets.section import ScrollPage
 from ui.widgets.status_led import StatusLed
 
+from camera import same_wrist_camera
 from camera.frame_worker import FrameWorker
 from camera.local_d405 import LiveStream, LocalD405
+from camera.local_gemini import LocalGemini
 from robot.arm_client import (
     ArmClient,
     RobotError,
@@ -77,7 +79,7 @@ from robot.motion_worker import MotionWorker
 from robot.state_poller import StatePoller
 from utils import transforms, units
 
-WINDOW_TITLE = "D405 手眼标定工具 · eye-in-hand"
+WINDOW_TITLE = f"{config.CAMERA_NAME} 手眼标定工具 · eye-in-hand"
 VERSION_TEXT = "v0.9 · ⑤配准 · ⑥轨迹编辑 · ⑦力控 · ⑧共享连接执行（默认不运动）"
 
 #: 期望的初始窗口尺寸（逻辑像素）。
@@ -160,6 +162,9 @@ IMPLEMENTED = {
     "solve.export_yaml": "_do_solve_export_yaml",
     # ④ 拼接采图（阶段 G）：手动采点位（彩色+深度 → RGB 光轴系点云）→ 按位姿拼到基座系
     "stitch.capture": "_do_stitch_capture",
+    "stitch.mark_position": "_do_stitch_mark_position",
+    "stitch.auto_capture": "_do_stitch_auto_capture",
+    "stitch.auto_stop": "_do_stitch_auto_stop",
     "stitch.stitch": "_do_stitch_stitch",
     "stitch.stitch_registered": "_do_stitch_registered",
     "stitch.export_ply": "_do_stitch_export_ply",
@@ -248,8 +253,7 @@ class MainWindow(QMainWindow):
         #: 采集基准位姿：界面单位（mm+°）与 SDK 单位各存一份（② 采集的随机中心）
         self._baseline_pose: Optional[list] = None
         self._baseline_pose_sdk: Optional[list] = None
-        #: 本机 D405 客户端与预览检出器（都懒建：第一次用到相机时才有开销）
-        self._camera: Optional[LocalD405] = None
+        self._camera: Optional[LocalD405 | LocalGemini] = None
         self._preview_detector = None
         #: 自动预览抓图失败只刷屏一次
         self._auto_fail_logged = False
@@ -265,6 +269,7 @@ class MainWindow(QMainWindow):
         self._stitch_session = None
         self._stitch_runner = None
         self._stitch_worker = None
+        self._scan_sequence = None
         self._stitch_result = None
         #: 最近一次拼接走的是哪条路（"direct" / "registered"）—— 导出 PLY 时决定文件名
         self._stitch_result_kind = "direct"
@@ -342,7 +347,7 @@ class MainWindow(QMainWindow):
         lbl_title = QLabel(WINDOW_TITLE, header)
         lbl_title.setObjectName("lbl_app_title")
 
-        lbl_sub = QLabel("RM75 + D405 · eye-in-hand（相机装法兰 / 板固定）", header)
+        lbl_sub = QLabel(f"RM75 + {config.CAMERA_NAME} · eye-in-hand（相机装法兰 / 板固定）", header)
         lbl_sub.setObjectName("lbl_app_sub")
 
         title_box = QVBoxLayout()
@@ -360,7 +365,7 @@ class MainWindow(QMainWindow):
         )
 
         self.led_arm = StatusLed("机械臂 未连接", header)
-        self.led_camera = StatusLed("D405 相机 未连接", header)
+        self.led_camera = StatusLed(f"{config.CAMERA_NAME} 相机 未检测", header)
 
         layout = QHBoxLayout(header)
         layout.setContentsMargins(12, 8, 12, 8)
@@ -547,6 +552,9 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------ 命令执行
     def _submit(self, name: str, func, *args, **kwargs) -> None:
         """把可能阻塞的 SDK 调用丢进命令队列线程执行。"""
+        if self._scan_sequence is not None:
+            self.log("WARN", "自动采图中，已忽略其他机械臂命令")
+            return
         if self.controller_owned:
             self.log("WARN", "⑦/⑧正在使用机械臂连接，拒绝①②④命令：" + name)
             return
@@ -787,14 +795,22 @@ class MainWindow(QMainWindow):
 
     # ------------------------------------------------------------ 急停条
     def _do_slow_stop(self) -> None:
+        if self._scan_sequence is not None:
+            self._do_stitch_auto_stop({})
+            return
         if self._call_now("缓停", self.client.slow_stop_now):
             self.log("WARN", "已下发轨迹缓停")
 
     def _do_pause(self) -> None:
+        if self._scan_sequence is not None:
+            self._do_stitch_auto_stop({})
+            return
         if self._call_now("暂停轨迹", self.client.pause_now):
             self.log("WARN", "已下发轨迹暂停（点「继续」恢复）")
 
     def _do_continue(self) -> None:
+        if self._scan_sequence is not None:
+            return
         if self._call_now("继续轨迹", self.client.resume_now):
             self.log("INFO", "已下发轨迹继续")
 
@@ -839,6 +855,8 @@ class MainWindow(QMainWindow):
 
     def _on_command_succeeded(self, name: str, result) -> None:
         self._robot_pending = max(0, self._robot_pending - 1)
+        if name in {"connect", "disconnect", "power_on", "power_off", "home", "jog"}:
+            self.stitch_panel.position_editor.invalidate()
         if name in BUSY_COMMANDS:
             self.connection_panel.set_busy(False)
 
@@ -911,6 +929,11 @@ class MainWindow(QMainWindow):
             self.connection_panel.set_drag_sensitivity(int(result))
             self.log("INFO", f"拖动灵敏度已写入并回读确认：{int(result)}")
 
+        elif name == "scan_position":
+            try:
+                self.stitch_panel.add_position(result)
+            except ValueError as exc:
+                self.stitch_panel.set_step(str(exc), "error")
         elif name == "home":
             # 回零结果以回读的关节角为准（movej(block=1) 返回后基本已经到位）
             text = "  ".join(f"{float(v):+.1f}" for v in (result or []))
@@ -924,6 +947,8 @@ class MainWindow(QMainWindow):
             self.connection_panel.set_link_failed("连接失败")
         if name == "drag_start":
             self._set_dragging(False)
+        if name == "scan_position":
+            self.stitch_panel.set_step("记录点位失败：" + message, "error")
         label = COMMAND_LABELS.get(name, name)
         self.log("ERROR", f"{label}失败：{message}")
         self._refresh_status_left()
@@ -964,10 +989,11 @@ class MainWindow(QMainWindow):
         self.log("INFO", f"状态轮询恢复（此前连续失败 {count} 次）")
 
     # ------------------------------------------------------------ 相机预览
-    def _camera_client(self) -> LocalD405:
-        """取（懒建）本机 D405 客户端 —— 进程内直接 import pyrealsense2 抓图。"""
+    def _camera_client(self) -> LocalD405 | LocalGemini:
+        """按设置延迟建立本机末端相机客户端。"""
         if self._camera is None:
-            self._camera = LocalD405(on_log=lambda level, message: self.log(level, message))
+            camera_type = LocalGemini if config.CAMERA_BACKEND == config.GEMINI_BACKEND else LocalD405
+            self._camera = camera_type(on_log=lambda level, message: self.log(level, message))
         return self._camera
 
     def _preview_annotate(self, captured: dict) -> dict:
@@ -1038,10 +1064,11 @@ class MainWindow(QMainWindow):
     # 与①页自动预览的区别：自动预览是「每次开流抓一张」（约 1s，带 ChArUco 检出、会落盘），
     # 实时预览是**常驻开流**、按间隔取最新一帧（不写盘，实测 D405 给帧 33ms/帧）。
     # 两条路互斥（同一个 D405），采集前都要让路。
-    def _live_stream_obj(self) -> LiveStream:
+    def _live_stream_obj(self) -> LiveStream | LocalGemini:
         """取（懒建）常驻流对象 —— 它开着的时候就代表相机被预览占着。"""
         if self._live_stream is None:
-            self._live_stream = LiveStream(
+            stream_type = LocalGemini if config.CAMERA_BACKEND == config.GEMINI_BACKEND else LiveStream
+            self._live_stream = stream_type(
                 on_log=lambda level, message: self.log(level, message))
         return self._live_stream
 
@@ -1165,9 +1192,11 @@ class MainWindow(QMainWindow):
         if name == "probe":
             result = result if isinstance(result, dict) else {}
             if result.get("ok"):
+                self.led_camera.set_state(True, f"{config.CAMERA_NAME} 相机 可用")
                 self.connection_panel.set_preview_status("相机正常", "ok")
                 self.log("INFO", f"相机检测通过：{result.get('detail')}")
             else:
+                self.led_camera.set_state(False, f"{config.CAMERA_NAME} 相机 检测失败")
                 self.connection_panel.set_preview_status("相机检测失败", "err")
                 self.log("ERROR", f"相机检测失败：{result.get('detail')}")
             return
@@ -1186,7 +1215,7 @@ class MainWindow(QMainWindow):
             self._on_live_frame(result)
             return
 
-        if name == "preview_close":
+        if name in ("preview_close", "scan_release"):
             return
 
         # grab / grab_auto（①页：带板和检出叠加）
@@ -1681,7 +1710,8 @@ class MainWindow(QMainWindow):
     # 本节的函数只负责守卫、起停与把信号画到界面上。
     def _stitch_running(self) -> bool:
         """④页线程是否还在跑（同 ``_capture_running``：不能只看 ``is None``）。"""
-        return self._stitch_worker is not None and self._stitch_worker.isRunning()
+        return self._scan_sequence is not None or (
+            self._stitch_worker is not None and self._stitch_worker.isRunning())
 
     def _stitch_handeye(self):
         """读当前选中的手眼结果（读不到记一条日志并返回 ``None``）。"""
@@ -1760,6 +1790,90 @@ class MainWindow(QMainWindow):
         runner.settings = settings
         runner.robot = self.client if self.client.connected else None
         return runner
+
+    def _do_stitch_mark_position(self, params):
+        from calib.stitch_positions import measured
+        if self._guard_capture("记录点位") or self._robot_pending or not self.client.connected:
+            self.stitch_panel.set_step("请先连接机械臂，并等前一项操作结束", "warn")
+            return
+        self._submit("scan_position", lambda: list(measured(self.client)[0]))
+
+    def _do_stitch_auto_capture(self, params):
+        from calib.stitch import StitchSettings
+        from calib.stitch_positions import ScanSequence
+        from calib.stitch_worker import StitchWorker
+        panel = self.stitch_panel
+        if self._guard_capture("自动采图") or self.controller_owned or self._robot_pending:
+            panel.set_step("机械臂正在执行其他任务，请等待结束", "warn")
+            return
+        if self._dragging or self._drag_resume or not self.client.connected:
+            panel.set_step("请先连接机械臂并退出拖动示教", "warn")
+            return
+        if not params.get("confirmed") or not params.get("positions"):
+            panel.set_step("请核对点位和本次运动确认", "warn")
+            return
+        try:
+            settings = StitchSettings.from_params(params)
+            settings.settle_check = True
+            if not settings.auto_zero_tool:
+                raise ValueError("自动采图需要开启采集前自动切零工具系")
+            if not 0 < settings.depth_range_m[0] < settings.depth_range_m[1]:
+                raise ValueError("请核对深度范围")
+            start_index = params.get("start_index", 1)
+            if start_index != 1 and not self._stitch_session_dir():
+                raise ValueError("请先在④读取存有前面点位的原采图会话，再续采")
+            runner = self._stitch_runner_for(settings)
+            sequence = ScanSequence(runner, params["positions"], params["speed"], params["confirmed"],
+                                    start_index=start_index)
+            self._pause_previews()
+            # An empty camera queue does not imply the in-flight preview job
+            # has finished. Wait for a FIFO barrier before moving the arm.
+            from threading import Event
+            released = Event()
+            self.camera_worker.submit("scan_release", released.set)
+            def job():
+                import time
+                deadline = time.monotonic() + 6.
+                while not released.is_set():
+                    sequence.gate()
+                    if time.monotonic() >= deadline:
+                        raise RuntimeError("相机预览尚未释放，未走位")
+                    sequence.cancelled.wait(.03)
+                if getattr(self._live_stream, "opened", False):
+                    raise RuntimeError("相机预览流未关闭，未走位")
+                return sequence.run()
+            worker = StitchWorker(runner, job, parent=self)
+            worker.log.connect(self.log)
+            worker.state.connect(panel.set_step)
+            worker.sample.connect(self._on_stitch_sample)
+            worker.progress.connect(self._on_stitch_progress)
+            worker.result.connect(self._on_stitch_captured)
+            worker.failed.connect(self._on_stitch_failed)
+            self._stitch_worker = worker
+            self._scan_sequence = sequence
+            panel.set_auto_running(True)
+            panel.progress.setValue(round(100 * (start_index - 1) / len(sequence.targets)))
+            panel.set_step("自动采图准备中", "run")
+            worker.start()
+        except Exception as exc:
+            self._scan_sequence = None
+            panel.set_auto_running(False)
+            self._resume_previews()
+            panel.set_step(str(exc), "error")
+            self.log("ERROR", f"自动采图未启动：{exc}")
+
+    def _do_stitch_auto_stop(self, params):
+        sequence = self._scan_sequence
+        if sequence is not None:
+            sequence.cancelled.set()
+            self.stitch_panel.set_step("已请求停止，等待收尾", "warn")
+            if sequence.moving and not self._call_now("停止自动采图", self.client.stop_now):
+                self.stitch_panel.set_step("停止指令失败，请立即检查并按实体急停", "error")
+
+    def _finish_scan(self):
+        if self._scan_sequence is not None:
+            self._scan_sequence = None
+            self.stitch_panel.set_auto_running(False)
 
     def _do_stitch_capture(self, params: dict) -> None:
         """④页：就地采一个点位（不动机械臂，采完自己换位姿再来）。"""
@@ -2353,6 +2467,10 @@ class MainWindow(QMainWindow):
             "row": StitchRunner.row_for(data, len(SAMPLE_COLUMNS) - 1),
         })
         if str(data.get("status") or "ok") == "ok":
+            if self._scan_sequence is not None and data.get("color_path"):
+                pixmap = QPixmap(data["color_path"])
+                if not pixmap.isNull():
+                    self.stitch_panel.set_preview(pixmap)
             self.stitch_panel.set_preview_status("已存盘", "ok")
         else:
             self.stitch_panel.set_preview_status("无位姿（只能单看）", "warn")
@@ -2381,6 +2499,7 @@ class MainWindow(QMainWindow):
         worker = self._stitch_worker
         if worker is not None and worker.isRunning():
             worker.wait(3000)
+        self._finish_scan()
         self.stitch_panel.set_busy(False)
         self._resume_previews()
         self._resume_drag_if_paused()
@@ -2401,6 +2520,9 @@ class MainWindow(QMainWindow):
             "variants": {"raw": {"xyz": info.get("xyz"), "rgb": info.get("rgb")}},
         }
         self._render_sample(result, "raw")
+        if result.get("auto_count"):
+            self.stitch_panel.progress.setValue(100)
+            self.stitch_panel.set_step(f"自动采图完成 · 已保存 {result['auto_count']} 个点位", "done")
         if self.stitch_panel.lingbot_enabled():
             self._start_lingbot_sample_job(result)
 
@@ -2423,7 +2545,10 @@ class MainWindow(QMainWindow):
         prefix = "LingBot 优化 · " if wanted == "lingbot" else ""
         pose = result.get("pose")
         handeye = self._stitch_handeye()
-        if pose and handeye is not None:
+        if handeye is not None and not same_wrist_camera(handeye.camera, result.get("camera")):
+            mode, note = "height", prefix + "本帧（彩色光轴系：请选择这台相机的手眼结果）"
+            frame = "camera"
+        elif pose and handeye is not None:
             matrix = transforms.pose_to_matrix([float(value) for value in pose]) @ handeye.X
             xyz = cloud.transform(xyz, matrix)
             mode, note = "rgb", prefix + "本帧（已按 F·X 放到基座系）"
@@ -2673,6 +2798,7 @@ class MainWindow(QMainWindow):
         worker = self._stitch_worker
         if worker is not None and worker.isRunning():
             worker.wait(3000)
+        self._finish_scan()
         self.stitch_panel.set_busy(False)
         self._resume_previews()
         self._resume_drag_if_paused()
@@ -2911,16 +3037,17 @@ class MainWindow(QMainWindow):
         # loads its reference and position/pose data together in this worker.
         trajectory_path = params.get('trajectory_path') if params.get('load_reference_trajectory') else None
         if not source_path or not reference_path:
-            self.log("WARN", "⑤页必须选择 D405 拼接云和数采基准云")
+            self.log("WARN", "⑤页须选择现场点云和数采参考 Mesh 或基准云")
             return
+        handeye_path = self.stitch_panel.current_calib()
 
         def job(progress, log):
-            progress(5, "读取 D405 拼接云")
+            progress(5, "读取现场点云、采图位姿和参考数据")
             data = reference.load_inputs(
                 source_path, reference_path, trajectory_path,
                 source_unit=params.get("source_unit", "auto"),
-                reference_unit=params.get("reference_unit", "auto"))
-            log("INFO", f"⑤ 输入已加载：D405 {len(data['source']['xyz']):,} 点 · "
+                reference_unit=params.get("reference_unit", "auto"), handeye_path=handeye_path)
+            log("INFO", f"⑤ 输入已加载：现场点云 {len(data['source']['xyz']):,} 点 · "
                         f"基准 {len(data['reference']['xyz']):,} 点")
             progress(100, "输入文件加载完成")
             return data
@@ -2960,8 +3087,8 @@ class MainWindow(QMainWindow):
         initial = (self._reference_registration["T_base_from_reference"]
                    if manual is None and self._reference_registration is not None else None)
         self.log("INFO", f"⑤ 开始配准：{settings.describe()}"
-                 + (" · 使用 D405 ROI" if source_roi is not None else " · 使用完整 D405 云")
-                 + (" · 先按 T_reference←base 将 D405 搬到数采系，再做 ICP"
+                 + (" · 使用现场 ROI" if source_roi is not None else " · 从现场点云筛选有效区域")
+                 + (" · 采用手动 T_reference←base 初值"
                     if manual is not None else " · 自动 FPFH 粗配准")
                  + (" · 复用当前矩阵作候选初值" if initial is not None else ""))
 
@@ -2980,8 +3107,7 @@ class MainWindow(QMainWindow):
             self.authoring_panel.set_registration(result)
             metric = result.get("metrics") or {}
             if not reference.registration_fit_passed(metric):
-                self.log("WARN", "⑤ 配准贴合较弱：请缩小 D405 ROI 到马桶、检查双色叠加；"
-                         "不要把当前矩阵直接用于机械臂运动")
+                self.log("WARN", "⑤ 当前配准的重叠或几何约束不足，请检查双色叠加并核对粗对齐")
             for name in ("T_reference_from_base", "T_base_from_reference"):
                 matrix = result[name]
                 self.log("INFO", f"⑤ 已得到 {name}：\n" +
@@ -2990,7 +3116,7 @@ class MainWindow(QMainWindow):
 
         self._start_reference_worker(
             ReferenceWorker(job, parent=self), done,
-            "正在按手动初值变换 D405 …" if manual is not None
+            "正在按手动初值检查重叠区域 …" if manual is not None
             else "正在做 FPFH 粗配准 …")
 
     def _do_reference_generate(self, params: dict) -> None:
@@ -3101,6 +3227,8 @@ class MainWindow(QMainWindow):
     # ============================================================ 动作分发
     def _on_emergency(self) -> None:
         """急停（Esc / 红色按钮）：主线程直发，不排队、不加锁。"""
+        if self._scan_sequence is not None:
+            self._scan_sequence.cancelled.set()
         if self.controller_owned:
             if self.force_panel.owns_controller:self.force_panel.request_stop()
             else:self.trajectory_panel.request_stop()
@@ -3123,8 +3251,12 @@ class MainWindow(QMainWindow):
 
     def _on_action(self, cmd: str, label: str, params: dict) -> None:
         """所有面板按钮的唯一落点：安全确认 → 已实现分发 → 未实现记录。"""
+        if self._scan_sequence is not None and cmd != "stitch.auto_stop" and cmd.startswith(
+                ("arm.", "camera.", "capture.", "stitch.")):
+            self.log("WARN", "④自动采图中，请先停止并等待结束")
+            return
         if self.controller_owned and (
-                cmd.startswith(("arm.", "capture.")) or cmd == "stitch.capture"):
+                cmd.startswith(("arm.", "capture.")) or cmd in ("stitch.capture", "stitch.auto_capture", "stitch.mark_position")):
             self.log("WARN", "⑦/⑧任务进行中，请等待结束后再使用：" + label)
             return
         if cmd in DANGEROUS:
@@ -3162,6 +3294,11 @@ class MainWindow(QMainWindow):
     # ============================================================ 退出
     def closeEvent(self, event) -> None:  # noqa: N802 - Qt 命名约定
         """关窗：停定时器 → 中止采集 → 退出拖动 → 停线程 → 断开连接（顺序不能反）。"""
+        if self._scan_sequence is not None:
+            self._do_stitch_auto_stop({})
+            event.ignore()
+            self.log("WARN", "正在停止自动采图，请等收尾完成后关闭窗口")
+            return
         if not self.force_panel.shutdown():
             event.ignore()
             return

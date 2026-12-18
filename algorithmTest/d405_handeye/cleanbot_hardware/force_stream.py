@@ -144,7 +144,8 @@ def bound_restriction_model(program,program_path):
 
 def execute(client,root,program_path,profile_path,settings,phase_index,limits,*,cancel,
             on_sample=None,confirmed=False,frequency_hz=200,verify_endpoint_position=True,
-            runner_factory=ForceNativeRunner,feedback_factory=ForceUDPFeedback,speed_percent=None):
+            runner_factory=ForceNativeRunner,feedback_factory=ForceUDPFeedback,speed_percent=None,
+            visual_servo=None):
     if confirmed is not True:raise RobotError('真实力位透传需要本次明确的运动授权')
     if type(verify_endpoint_position) is not bool:raise ValueError('末点位置验收选项须为布尔值')
     client.last_force_summary=None
@@ -157,6 +158,8 @@ def execute(client,root,program_path,profile_path,settings,phase_index,limits,*,
     settings.validate();limits=validate_limits(limits,settings)
     sdk_parameters=settings.sdk_parameters()
     tool_z_only=tuple(sdk_parameters['control_mode'])==TOOL_Z_FORCE_MOTION
+    if visual_servo is not None and not tool_z_only:
+        raise RobotError('视觉伺服仅支持 XY 运动、Z 恒力、姿态随轨迹的关节力位透传')
     from .canfd_profile import force_profile
     timing=force_profile(frequency_hz);period=timing['period_s']
     if cancel():raise RobotError('力位透传准备已取消')
@@ -260,7 +263,7 @@ def execute(client,root,program_path,profile_path,settings,phase_index,limits,*,
         internal_plan_summary=body_plan['summary'])
     if correction_report is not None:summary['controller_pose_correction']=correction_report
     client.last_force_summary=summary
-    runner=runner_factory();feedback=feedback_factory(client);monitor=None;publisher=None
+    runner=runner_factory();feedback=feedback_factory(client);monitor=None;publisher=None;vision=None
     native_contact=hasattr(runner,'configure_contact_guard')
     native_restrictions=restriction_model is not None and native_contact
     summary['contact_guard_source']='native_udp' if native_contact else 'python_feedback'
@@ -361,6 +364,15 @@ def execute(client,root,program_path,profile_path,settings,phase_index,limits,*,
                     expected_measured_force_z_n=settings.expected_measured_force_z(),
                     reference_brush_pose_m_rad=target.tolist(),
                     contact_detected=contact['contact_present'],**summary['last_feedback'])
+                if vision is not None:
+                    active = (active_sample and contact['contact_verified'] and contact['contact_present']
+                              and contact['stable_for_s'] >= limits['contact_settle_s']
+                              and state['arm_current_status']=='move_through_force_pose')
+                    visual = vision.feedback(runner,stamp,pose,k,active)
+                    current_row['execution']['visual_servo']=visual
+                    if 'applied_sample_index' in visual:
+                        j=visual['applied_sample_index']
+                        visual['sent_joint_deg']=(samples[j]+np.asarray(visual['applied_joint_deg'])).tolist()
                 if not native_contact:
                     monitor_progress['stage']='checking_safety'
                     if now-stamp>.1:raise RobotError('力位透传UDP反馈超过100ms')
@@ -438,6 +450,24 @@ def execute(client,root,program_path,profile_path,settings,phase_index,limits,*,
         if current_program!=program or current_digest!=digest:raise RobotError('准备期间源轨迹变化')
         if sha(profile_path)!=summary['profile_sha256']:raise RobotError('准备期间力传感器配置变化')
         if timed('final_profile_validation',lambda:validate_profile(client,profile_path))!=profile:raise RobotError('准备期间力传感器配置或活动工具变化')
+        if visual_servo is not None:
+            from .visual_servo import VisualServo
+            if not native_contact:
+                raise RobotError('视觉伺服需要原生接触与位姿保护')
+            vision=timed('prepare_visual_servo',lambda:VisualServo(
+                visual_servo,program,program_path,model,tcp,body_samples,cancel))
+            summary.update(visual_servo=vision.report,original_joint_references_preserved=not vision.correct,
+                           nominal_plan_preserved=True)
+            if vision.correct:
+                from .continuous_joint_plan import _timing_limits
+                physical=np.rad2deg(model.limits)
+                low,high=client.limits()
+                margin=client.config.joint_limit_margin_deg
+                bounds=np.column_stack((np.maximum(physical[:,0],low)+margin,
+                                        np.minimum(physical[:,1],high)-margin))
+                dynamics=_timing_limits(velocity,acceleration,client.config.plan_jerk_deg_s3,speed,period)
+            timed('open_visual_depth',vision.open)
+            stopped()
         if hasattr(runner,'activate_timing'):
             timed('activate_temporary_cpu_latency_request',runner.activate_timing)
             summary['temporary_cpu_idle_latency_us']=0
@@ -478,11 +508,16 @@ def execute(client,root,program_path,profile_path,settings,phase_index,limits,*,
         if correction is not None:runner.configure_pose_feedback(correction)
         if native_contact:runner.configure_contact_guard(settings,limits,model,tcp,verify_endpoint_position)
         if native_restrictions:runner.configure_restriction_guard(model,restriction_model)
+        if vision is not None and vision.correct:
+            runner.configure_visual_servo(vision.maps,len(samples)-len(body_samples),bounds,*dynamics)
         runner.attach_feedback(feedback,samples,client.config.target_tolerance_deg)
         publisher=threading.Thread(target=publish,name='force-visualization',daemon=True);publisher.start()
         monitor=threading.Thread(target=observe,name='force-feedback',daemon=True);monitor.start()
         if not ready.wait(2):raise RobotError('2秒未收到有效工具坐标力/位姿UDP，未开力位透传')
         if failures:raise RobotError('力位透传反馈准备失败：'+str(failures[0]))
+        if vision is not None:
+            vision.start(poses,len(samples)-len(body_samples))
+            timed('prestart_visual_check',lambda:vision.check_ready(lambda:cancel() or bool(failures)))
         if not native_contact:runner.enable_monitor_watchdog(.1)
         stopped()
         with client.lock:
@@ -524,6 +559,9 @@ def execute(client,root,program_path,profile_path,settings,phase_index,limits,*,
             client.cancelled.clear();client._canfd_native=runner;stopped()
             summary['first_sample_age_at_start_ms']=(time.monotonic()-fresh_stamp)*1000
             stage_timings['total_preparation_before_start']=round(time.monotonic()-preparation_started,6)
+            if vision is not None:
+                if failures:raise RobotError(str(failures[0]))
+                if not vision.ready():raise RobotError('开启前视觉反馈失效，未开启力位透传')
             start_attempted=True
             check(arm.rm_start_force_position_move(),'Start_Force_Position_Move未明确成功')
             summary['start_acknowledged']=True;origin[0]=time.monotonic();started=True
@@ -557,7 +595,9 @@ def execute(client,root,program_path,profile_path,settings,phase_index,limits,*,
                 reasons={1:'取消',2:'发送超出绝对时限',3:'发送周期异常，禁止追赶补发',4:'SDK发送失败',5:'UDP反馈超过100ms',
                     6:endpoint_timeout,7:'参数或ABI无效',8:'实时调度不可用',9:'CPU3不可用',10:'力/位姿/报警越界',
                     11:'原生接触建立超时',12:'力控监视线程超过100ms未更新'
-                    + ('（正在检查环境/相机包络）' if progress['stage']=='checking_restrictions' else '')}
+                    + ('（正在检查环境/相机包络）' if progress['stage']=='checking_restrictions' else ''),
+                    13:'视觉纠偏超过400ms未获得有效图像与接触反馈',14:'视觉修正超出关节或运动学限值',
+                    15:'视觉修正目标触及限制区域',16:'视觉修正量或时间戳无效'}
                 detail=summary.get('native_stop_detail')
                 raise RobotError('力位透传停止：'+(detail['message'] if code==10 and detail else reasons.get(code,str(code))))
             stopped()
@@ -581,6 +621,9 @@ def execute(client,root,program_path,profile_path,settings,phase_index,limits,*,
                 except Exception as error:summary['stop_errors'].append(method+': '+str(error))
         # Force OFF must precede potentially slow logging callbacks and joins.
         if monitor:monitor.join(timeout=1)
+        if vision is not None:
+            try:vision.close()
+            except Exception as error:summary['stop_errors'].append('释放视觉伺服：'+str(error))
         if publisher:publisher.join(timeout=2)
         try:runner.stop_feedback()
         except Exception as error:summary['stop_errors'].append('停止UDP接收：'+str(error))
@@ -634,6 +677,8 @@ def execute(client,root,program_path,profile_path,settings,phase_index,limits,*,
                 with (folder/'force_feedback.jsonl').open('a',encoding='utf-8') as stream:
                     stream.write(json.dumps(dict(event='force_control_stopped',**terminal),ensure_ascii=False,allow_nan=False)+'\n')
             save_log('force_feedback.jsonl terminal event',append_terminal)
+        if vision is not None:
+            vision.finish_inspection(folder,summary)
         save_log('result.json',lambda:(folder/'result.json').write_text(
             json.dumps(summary,ensure_ascii=False,allow_nan=False,indent=2),encoding='utf-8'))
         if summary['stop_errors']:raise RobotError((str(primary)+'；' if primary else '')+'力控退出失败：'+

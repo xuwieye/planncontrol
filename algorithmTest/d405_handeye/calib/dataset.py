@@ -44,6 +44,7 @@ from pathlib import Path
 from typing import Callable, Dict, List, Optional, Sequence
 
 import config
+from camera import same_wrist_camera
 
 #: 会话目录名前缀
 SESSION_PREFIX = "session_"
@@ -96,7 +97,7 @@ class SessionWriter:
         self.meta: Dict = dict(meta or {})
         self.meta.setdefault("session", self.name)
         self.meta.setdefault("created", time.strftime("%Y-%m-%d %H:%M:%S"))
-        self.meta.setdefault("purpose", "eye-in-hand 手眼标定采集（D405 装法兰 / 板固定）")
+        self.meta.setdefault("purpose", "eye-in-hand 手眼标定采集（相机装法兰 / 板固定）")
         self.meta.setdefault(
             "identity",
             "F_i = 基座←法兰（SDK pose，m/rad，已切零工具系）; "
@@ -137,6 +138,11 @@ class SessionWriter:
         if not camera_meta:
             return
         recorded = self.meta.get("camera") or {}
+        if ((recorded or self.count_samples()) and not same_wrist_camera(recorded, camera_meta)):
+            raise ValueError("相机与本标定会话不一致，请新建采集会话")
+        if (recorded.get("backend") == config.GEMINI_BACKEND
+                and recorded.get("color_intrinsics") != camera_meta.get("color_intrinsics")):
+            raise ValueError("Gemini 336L 彩色内参发生变化，请按统一规格新建标定会话")
         streams = [str(name) for name in (camera_meta.get("enabled_streams") or [])]
         old_streams = [str(name) for name in (recorded.get("enabled_streams") or [])]
         # 已经记过：只有「同分辨率下留档流变多」才值得补记（降分辨率/变少都不改）
@@ -146,6 +152,7 @@ class SessionWriter:
         if recorded and not upgraded:
             return
         self.update_meta(camera={
+            "backend": camera_meta.get("backend"),
             "device": camera_meta.get("device"),
             "serial": camera_meta.get("serial"),
             "firmware": camera_meta.get("firmware"),

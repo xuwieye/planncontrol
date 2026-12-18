@@ -647,6 +647,7 @@ class SolveResult:
     warnings: List[str] = field(default_factory=list)
     provenance: Optional[Dict] = None
     created: str = ""
+    camera: Dict = field(default_factory=dict)
 
     # ---------------------------------------------------------------- 摘要
     @property
@@ -777,6 +778,7 @@ class SolveResult:
             ],
             "settings": (self.settings.to_dict() if self.settings else {}),
             "provenance": self.provenance,
+            "camera": dict(self.camera),
         }
 
 
@@ -929,6 +931,7 @@ def solve_session(directory, settings: Optional[SolverSettings] = None, *,
         provenance = capture_provenance(session)
     except Exception as exc:
         warnings.append(f"训练样本溯源记录未完成，独立验证需原会话：{exc}")
+    camera = session.meta.get("camera") or {}
     result = SolveResult(
         session=session.name, session_dir=Path(session.directory),
         X=X_main if isinstance(X_main, np.ndarray) else np.asarray(X_main),
@@ -942,6 +945,7 @@ def solve_session(directory, settings: Optional[SolverSettings] = None, *,
         holdout=holdout_info, ba=ba_info, settings=settings, warnings=warnings,
         provenance=provenance,
         created=time.strftime("%Y-%m-%d %H:%M:%S"),
+        camera={key: camera[key] for key in ("backend", "serial", "device") if camera.get(key)},
     )
     median_mm, median_deg = result.median_error()
     step(100, f"求解完成：{main_label} · 逐样本中位 {median_mm:.2f}mm / {median_deg:.3f}°"

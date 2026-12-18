@@ -29,6 +29,7 @@ from typing import Callable, Dict, List, Optional, Sequence, Tuple
 import numpy as np
 
 import config
+from camera import OPENCV_DISTORTION
 from utils import transforms, units
 
 #: meta 里没有深度尺度时的兜底（D405 实测 1e-4 m/单位）——用到会打 WARN
@@ -53,6 +54,7 @@ class Handeye:
     main_label: str = ""
     path: Optional[Path] = None
     metrics: Dict = field(default_factory=dict)
+    camera: Dict = field(default_factory=dict)
 
     def pose_mm_deg(self) -> List[float]:
         """``[x, y, z(mm), rx, ry, rz(°)]``（界面显示用）。"""
@@ -108,7 +110,8 @@ def load_handeye(target) -> Handeye:
     return Handeye(X=X, session=str(payload.get("session") or path.parent.name),
                    created=str(payload.get("created") or ""),
                    main_label=str(payload.get("main_label") or ""),
-                   path=path, metrics=dict(payload.get("metrics") or {}))
+                   path=path, metrics=dict(payload.get("metrics") or {}),
+                   camera=dict(payload.get("camera") or {}))
 
 
 # ====================================================================== 内参工具
@@ -141,6 +144,8 @@ def rs_intrinsics(intrinsics: Dict, size: Optional[Sequence[int]] = None):
     自己实现容易错；SDK 的 ``rs2_project_point_to_pixel`` 才认得它。实测逐点调用约
     1µs/点（23 万点 ≈0.25s），完全负担得起。
     """
+    if intrinsics.get("model") == OPENCV_DISTORTION:
+        return None
     try:
         import pyrealsense2 as rs
     except ImportError:
@@ -166,6 +171,22 @@ def rs_intrinsics(intrinsics: Dict, size: Optional[Sequence[int]] = None):
         return restored
     except Exception:  # noqa: BLE001 - 个别字段 SDK 不认就退回自算
         return None
+
+
+def _opencv_camera(intrinsics: Dict) -> Tuple[np.ndarray, np.ndarray]:
+    matrix = np.array([[intrinsics["fx"], 0.0, intrinsics["ppx"]],
+                       [0.0, intrinsics["fy"], intrinsics["ppy"]],
+                       [0.0, 0.0, 1.0]], dtype=np.float64)
+    return matrix, np.asarray(intrinsics["coeffs"], dtype=np.float64)
+
+
+def deproject_opencv(uv: np.ndarray, z: np.ndarray, intrinsics: Dict) -> np.ndarray:
+    """Brown–Conrady 像素与轴向深度（米）转相机光轴系坐标。"""
+    import cv2
+
+    matrix, coeffs = _opencv_camera(intrinsics)
+    rays = cv2.undistortPoints(uv.reshape(-1, 1, 2), matrix, coeffs).reshape(-1, 2)
+    return np.column_stack((rays * z[:, None], z))
 
 
 def depth_to_color_matrix(extrinsics: Optional[Dict]) -> Optional[np.ndarray]:
@@ -274,7 +295,9 @@ def depth_points(source, intrinsics: Dict, depth_scale_m: Optional[float], *,
         raise CloudError(f"{IMAGE_ERROR}：{source}")
 
     scale = float(depth_scale_m or 0.0)
-    if scale <= 0:
+    if not np.isfinite(scale) or scale <= 0:
+        if intrinsics.get("model") == OPENCV_DISTORTION:
+            raise CloudError("Gemini 336L 样本缺少有效的深度尺度")
         scale = DEFAULT_DEPTH_SCALE_M
         if on_log is not None:
             on_log("WARN", f"meta 里没有深度尺度，按 D405 常见值 {scale} m/单位算"
@@ -294,6 +317,10 @@ def depth_points(source, intrinsics: Dict, depth_scale_m: Optional[float], *,
     if not valid.any():
         return np.zeros((0, 3), dtype=np.float64), np.zeros((0, 2), dtype=np.float64)
 
+    uv = np.column_stack((u[valid], v[valid]))
+    if intrinsics.get("model") == OPENCV_DISTORTION:
+        return deproject_opencv(uv, z[valid], intrinsics), uv
+
     coefficients = [float(value) for value in (intrinsics.get("coeffs") or [])]
     if any(abs(value) > 1e-9 for value in coefficients) and on_log is not None:
         on_log("WARN", "深度流带非零畸变系数，而本模块按小孔模型反投影（D405 实测全 0）——"
@@ -304,7 +331,6 @@ def depth_points(source, intrinsics: Dict, depth_scale_m: Optional[float], *,
     x = (u - ppx) / fx * z
     y = (v - ppy) / fy * z
     xyz = np.stack([x[valid], y[valid], z[valid]], axis=1)
-    uv = np.stack([u[valid], v[valid]], axis=1)
     return xyz, uv
 
 
@@ -333,6 +359,18 @@ def project_to_color(points: np.ndarray, intrinsics: Dict, *, hint_uv: Optional[
     count = points.shape[0]
     if count == 0:
         return np.zeros((0, 2)), np.zeros(0, dtype=bool), "none"
+
+    if intrinsics.get("model") == OPENCV_DISTORTION:
+        import cv2
+
+        matrix, coeffs = _opencv_camera(intrinsics)
+        valid = np.isfinite(points).all(axis=1) & (points[:, 2] > 1e-6)
+        uv = np.zeros((count, 2), dtype=np.float64)
+        if valid.any():
+            zero = np.zeros(3, dtype=np.float64)
+            projected, _ = cv2.projectPoints(points[valid], zero, zero, matrix, coeffs)
+            uv[valid] = projected.reshape(-1, 2)
+        return uv, valid, "opencv"
 
     if prefer_sdk:
         restored = rs_intrinsics(intrinsics)
@@ -434,6 +472,8 @@ def build_cloud(depth_source, color_source, *, depth_intrinsics: Dict, color_int
     matrix = depth_to_color_matrix(extrinsics)
     source = "meta"
     if matrix is None:
+        if depth_intrinsics.get("model") == OPENCV_DISTORTION:
+            raise CloudError("Gemini 336L 样本缺少有效的深度到彩色外参")
         source = "missing"
         matrix = np.eye(4, dtype=np.float64)
         if on_log is not None:
@@ -451,7 +491,7 @@ def build_cloud(depth_source, color_source, *, depth_intrinsics: Dict, color_int
     if color is not None:
         uv, valid, method = project_to_color(xyz_rgb, color_intrinsics, hint_uv=uv_hint,
                                             hint_size=color_size, prefer_sdk=prefer_sdk)
-        rgb = sample_colors(uv, valid, color, fallback_uv=uv_hint)
+        rgb = sample_colors(uv, valid, color, fallback_uv=None if method == "opencv" else uv_hint)
     else:
         if on_log is not None:
             on_log("WARN", f"{IMAGE_ERROR}（彩色）：{color_source} —— 这次点云只有几何、没有颜色")
@@ -605,6 +645,7 @@ def stitch(samples: Sequence[Dict], X, *, poses: Optional[Sequence[np.ndarray]] 
                              ([value * 1000.0 for value in pose_mm_deg[:3]]
                               + [np.degrees(value) for value in pose_mm_deg[3:]])],
             "camera_origin_m": [round(float(value), 6) for value in base_from_cam[:3, 3]],
+            "T_base_from_camera": base_from_cam.tolist(),
             "source": poses_source,
         })
 

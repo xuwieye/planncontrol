@@ -1,6 +1,7 @@
 """Registration persistence always uses capture Base, never simulation world or current Base."""
 import json
 from dataclasses import asdict, replace
+from hashlib import sha256
 from pathlib import Path
 import numpy as np
 from calib.reference_registration import (validate_rigid_matrix,transform_points,_jsonable,
@@ -20,6 +21,13 @@ def _input_hashes(data):
             hashes[name] = digest(path)
         if loaded is not None and hashes.get(name) != loaded:
             raise ReferenceRegistrationError(f'当前 {name} 点云文件自加载后已变化，请重新加载')
+    context = data['source'].get('observation_files') or {}
+    if context:
+        for name, expected in context.items():
+            path = Path(name)
+            if not path.is_file() or digest(path) != expected:
+                raise ReferenceRegistrationError(f'采样位姿、手眼或原始深度已变化，请重新加载：{path.name}')
+        hashes['view_context'] = sha256(json.dumps(context, sort_keys=True).encode('utf-8')).hexdigest()
     return hashes
 
 
@@ -37,7 +45,7 @@ def save_registration(path,data,result,*,write_trace=True):
     from calib.coordinate_trace import registration_trace,save_trace
     for name in ('T_reference_from_base_manual','T_reference_correction'):
         if result.get(name) is not None:payload[name]=_jsonable(result[name])
-    for name in ('reference_sampling', 'registration_request'):
+    for name in ('reference_sampling', 'registration_request', 'icp', 'reference_visible_aligned'):
         if result.get(name) is not None:
             payload[name]=_jsonable(result[name])
     payload['coordinate_trace']=registration_trace(result,inputs=data)
@@ -64,6 +72,10 @@ def load_registration(path,data,*,require_input_binding=False):
             target=Path(data[name]['path'])
             if not target.is_file() or data[name].get('sha256',expected)!=expected or digest(target)!=expected:
                 raise ValueError('同一路径下的'+name+'点云内容已改变，请重新配准')
+    recorded_context = (payload.get('input_sha256') or {}).get('view_context')
+    live_context = _input_hashes(data).get('view_context')
+    if (recorded_context is not None or require_input_binding and live_context is not None) and recorded_context != live_context:
+        raise ValueError('配准文件绑定的采样位姿、手眼或原始深度与当前数据不同，请重新配准')
     matrix=validate_rigid_matrix(payload['T_base_from_reference'])
     inv=validate_rigid_matrix(payload['T_reference_from_base'])
     if not np.allclose(matrix@inv,np.eye(4),atol=1e-7):raise ValueError('配准正/逆矩阵不一致')
@@ -73,6 +85,13 @@ def load_registration(path,data,*,require_input_binding=False):
         'mode':'loaded_capture_base_registration'}
     if payload.get('registration_request') is not None:
         result['registration_request']=payload['registration_request']
+    if payload.get('icp') is not None:
+        result['icp'] = payload['icp']
+    if 'reference_visible_aligned' in payload:
+        preview = np.asarray(payload['reference_visible_aligned'], dtype=np.float64).reshape(-1, 3)
+        if len(preview) > 7000 or not np.isfinite(preview).all():
+            raise ValueError('配准文件可见区预览点无效')
+        result['reference_visible_aligned'] = preview
     if 'reference_sampling' in payload:
         sampling=payload['reference_sampling']
         result['reference_sampling']=sampling
@@ -110,7 +129,8 @@ def register_with_history(data, settings, *, output_dir, source_roi=None,
     input_hashes = _input_hashes(data)
     roi = _roi_bounds(source_roi)
     manual = manual_transform_reference_from_base
-    request = _jsonable(dict(version=1, settings=asdict(settings), source_roi=roi,
+    is_mesh = 'triangles' in data['reference']
+    request = _jsonable(dict(version=2 if is_mesh else 1, settings=asdict(settings), source_roi=roi,
                             T_reference_from_base_manual=manual))
     previous = None
     cache = Path(output_dir).expanduser().resolve() / 'last_good_registration.json' if output_dir else None
@@ -142,13 +162,14 @@ def register_with_history(data, settings, *, output_dir, source_roi=None,
     result = register_clouds(data['source'], data['reference'], settings=solve_settings,
         source_roi=roi, initial_transform=initial_transform,
         manual_transform_reference_from_base=manual, on_progress=on_progress, on_log=on_log)
-    if previous is not None and not registration_fit_passed(result['metrics']):
+    if (previous is not None and not registration_fit_passed(result['metrics']) and
+            (not is_mesh or previous[0]['metrics'].get('kind') == 'visible_point_to_mesh')):
         log('WARN', '⑤ 本次精配准贴合较弱，已恢复已核验的上次配准矩阵')
         result = reuse(previous[0], '已恢复已核验的上次配准')
     if _input_hashes(data) != input_hashes:
         raise ReferenceRegistrationError('点云文件在配准期间发生变化，请重新加载')
     result.update(registration_request=request, settings=settings)
-    if cache is not None and len(input_hashes)==2 and registration_fit_passed(result['metrics']):
+    if cache is not None and {'source', 'reference'} <= input_hashes.keys() and registration_fit_passed(result['metrics']):
         try:
             save_registration(cache, data, result, write_trace=False)
         except OSError as error:

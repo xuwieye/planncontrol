@@ -3,15 +3,15 @@
 
 坐标约定::
 
-    source/base cloud   ④页 ``stitched/merged.npz``，已经在机器人基座系
-    reference cloud     数采设备输出（``toilet1.xyz``），仍在数采/基准坐标系
+    source/base cloud   ④页 Base 拼接云，或按 F_i·X 变换到 Base 的单帧
+    reference           数采 Mesh 或点云，处于数采/基准坐标系
     T_base_from_reference
                         本模块的主结果；``p_base = T @ p_reference``
     T_reference_from_base_manual
                         手动粗对齐配置；``p_reference = T @ p_base``，方向与主结果相反
 
-有手动初值时，先把 D405/base 云变换到 reference 系，再在 reference 系做多尺度
-point-to-plane ICP；没有手动初值时，使用 FPFH + RANSAC/FGR 做自动粗配准。
+手动粗对齐或 FPFH + RANSAC/FGR 提供初值。Mesh 由现场点云驱动可见区 Point-to-Mesh
+优化，点云模板沿用多尺度 point-to-plane ICP。
 ``trajectory.poly`` 的空行表示分段；每行前三列是米制 XYZ。轨迹姿态由折线切线和基准
 点云局部 PCA 法向组成，之后按 ``T_base_from_reference`` 进入基座系，并用
 ``T_base_flange = T_base_tool · inv(T_flange_tool)`` 换算为零工具系法兰位姿。
@@ -93,6 +93,9 @@ class RegistrationSettings:
     use_global: bool = True
     reference_sampling: str = "auto"
     reference_voxel_m: float = 0.004
+    icp_voxels_m: Tuple[float, ...] = tuple(config.REFERENCE_REG_ICP_VOXELS_M)
+    icp_normal_radii_m: Tuple[float, ...] = tuple(config.REFERENCE_REG_ICP_NORMAL_RADII_M)
+    icp_iterations: Tuple[int, ...] = ()
 
     @classmethod
     def from_params(cls, params: Optional[Dict] = None) -> "RegistrationSettings":
@@ -103,6 +106,10 @@ class RegistrationSettings:
                 setattr(data, key, max(1e-5, float(params[key])))
         if params.get("voxel_mm") is not None:
             data.voxel_m = max(1e-5, float(params["voxel_mm"]) / 1000.0)
+        if params.get("normal_radius_mm") is not None:
+            data.normal_radius_m = max(1e-5, float(params["normal_radius_mm"]) / 1000.0)
+        if params.get("feature_radius_mm") is not None:
+            data.feature_radius_m = max(1e-5, float(params["feature_radius_mm"]) / 1000.0)
         if params.get("global_distance_mm") is not None:
             data.global_distance_m = max(1e-5, float(params["global_distance_mm"]) / 1000.0)
         if params.get("icp_scales_mm"):
@@ -110,6 +117,12 @@ class RegistrationSettings:
                       for value in params["icp_scales_mm"]]
             if values:
                 data.icp_scales_m = tuple(values)
+        for key, attr in (("icp_voxels_mm", "icp_voxels_m"),
+                          ("icp_normal_radii_mm", "icp_normal_radii_m")):
+            if params.get(key):
+                setattr(data, attr, tuple(float(value) / 1000.0 for value in params[key]))
+        if params.get("icp_iterations"):
+            data.icp_iterations = tuple(int(value) for value in params["icp_iterations"])
         if params.get("max_iter") is not None:
             data.max_iter = max(1, int(params["max_iter"]))
         if params.get("ransac_iter") is not None:
@@ -130,13 +143,37 @@ class RegistrationSettings:
             data.reference_voxel_m = mm / 1000
         return data
 
+    def fine_stages(self) -> Tuple["ICPStage", ...]:
+        if not self.icp_voxels_m or not self.icp_normal_radii_m:
+            raise ReferenceRegistrationError("请设置精配准的体素和法向半径")
+        stages = []
+        for i, distance in enumerate(self.icp_scales_m):
+            voxel = self.icp_voxels_m[min(i, len(self.icp_voxels_m) - 1)]
+            normal = self.icp_normal_radii_m[min(i, len(self.icp_normal_radii_m) - 1)]
+            iterations = self.icp_iterations[min(i, len(self.icp_iterations) - 1)] if self.icp_iterations else self.max_iter
+            if not all(math.isfinite(v) and v > 0 for v in (voxel, normal, distance)) or iterations < 1:
+                raise ReferenceRegistrationError("每级精配准的体素、法向半径、对应距离和迭代上限须大于零")
+            stages.append(ICPStage(float(voxel), float(normal), float(distance), int(iterations)))
+        if not stages:
+            raise ReferenceRegistrationError("至少需要一级精配准参数")
+        return tuple(stages)
+
     def describe(self) -> str:
-        scales = "/".join(f"{value * 1000:g}" for value in self.icp_scales_m)
+        stages = " / ".join(f"{stage.voxel_m*1000:g}/{stage.normal_radius_m*1000:g}/"
+                            f"{stage.distance_m*1000:g} × {stage.max_iter}" for stage in self.fine_stages())
         sampling = {"auto": "自动基准采样", "manual": f"基准体素 {self.reference_voxel_m * 1000:g}mm",
                     "vertices": "原始基准顶点"}[self.reference_sampling]
         return (f"全局体素 {self.voxel_m * 1000:g}mm · FPFH {self.feature_radius_m * 1000:g}mm · "
                 f"RANSAC {self.global_distance_m * 1000:g}mm/{self.ransac_iter:,} 次 · "
-                f"ICP {scales}mm × {self.max_iter} · {sampling}")
+                f"ICP（体素/法向/对应 mm）{stages} · {sampling}")
+
+
+@dataclass(frozen=True)
+class ICPStage:
+    voxel_m: float
+    normal_radius_m: float
+    distance_m: float
+    max_iter: int
 
 
 @dataclass
@@ -604,13 +641,18 @@ def require_base_source(source):
     """
     path = Path(source['path']) if source.get('path') else None
     frame = str(source.get('frame', '')).lower()
+    if frame == 'capture_robot_base' and source.get('single_view_transform') is not None:
+        validate_rigid_matrix(source['single_view_transform'], '单帧 Base←RGB')
+        return source
     if path is not None:
         scan = path.parent / 'scan.json'
         if scan.is_file():
             try:
                 record = json.loads(scan.read_text(encoding='utf-8-sig'))
                 cloud = record.get('cloud') or {}
+                optimized = record.get('lingbot') or {}
                 names = [cloud.get(k) for k in ('file', 'ply_file')]
+                names += [optimized.get(k) for k in ('cloud_file', 'ply_file')]
                 if path.name in names:
                     frame = str(cloud.get('frame', record.get('frame', frame))).lower()
             except (OSError, ValueError, TypeError) as exc:
@@ -622,26 +664,40 @@ def require_base_source(source):
                 frame = 'rgb_optical'
     if frame in ('rgb_optical', 'depth_optical', 'camera', 'camera_optical', 'color_optical'):
         raise ReferenceRegistrationError(
-            '当前D405源云是相机光轴系（' + frame + '），不是机器人Base系。'
-            '请在④用采图法兰位姿 F_i 和手眼 X 完成拼接：p_Base = F_i @ X @ p_camera，'
-            '保存本次会话的 stitched/merged.npz，再导入⑤。'
-            '不能把 cloud_00.ply 的相机→数采配准矩阵标成 Base→数采；手动初值也需按Base源云重设。')
+            '此源云处于相机光轴系（' + frame + '）。请在⑤载入带 scan.json、'
+            '法兰位姿和手眼结果的④单帧（F_i @ X），或选择已经变换到 Base 的拼接云。')
     return source
 
 
 def load_inputs(source_path, reference_path, trajectory_path=None, *,
-                source_unit: str = "auto", reference_unit: str = "auto") -> Dict:
+                source_unit: str = "auto", reference_unit: str = "auto", handeye_path=None) -> Dict:
+    from calib.cloud import CloudError
+    from calib.reference_observations import ObservationError, source_context
     from trajectory_editor.poly_binding import digest
     source_path = Path(source_path).expanduser().resolve()
-    require_base_source({'path': str(source_path)})
+    if not source_path.is_file():
+        require_base_source({'path': str(source_path)})
     try:
         source_hash = digest(source_path)
-        source = load_cloud(source_path, unit=source_unit)
-        if digest(source_path) != source_hash:
-            raise ReferenceRegistrationError('D405 源点云在加载期间发生变化，请重新加载')
-    except OSError as error:
-        raise ReferenceRegistrationError(f'无法读取 D405 源点云：{source_path}：{error}') from error
-    source.update(sha256=source_hash, requested_unit=source_unit)
+        context = source_context(source_path, selected_handeye=handeye_path)
+        converted = context.get('base_from_camera')
+        cloud_path = context.get('cloud_path', source_path)
+        if converted is None:
+            require_base_source({'path': str(source_path)})
+        elif source_unit not in ('auto', 'm'):
+            raise ReferenceRegistrationError('④单帧点云的单位固定为米，请选自动或米')
+        cloud_hash = digest(cloud_path)
+        source = load_cloud(cloud_path, unit='m' if converted is not None else source_unit)
+        if digest(source_path) != source_hash or digest(cloud_path) != cloud_hash:
+            raise ReferenceRegistrationError('源点云在加载期间发生变化，请重新加载')
+    except (OSError, ValueError, ObservationError, CloudError) as error:
+        raise ReferenceRegistrationError(f'无法读取源云：{error}') from error
+    if converted is not None:
+        source.update(xyz=transform_points(source['xyz'], converted), frame='capture_robot_base',
+                      single_view_transform=converted, path=str(source_path), name=cloud_path.parent.name)
+        context['observation_files'][str(cloud_path)] = cloud_hash
+    source.update(sha256=source_hash, requested_unit=source_unit, views=context.get('views', ()),
+                  expected_views=context.get('expected_views', 0), observation_files=context.get('observation_files', {}))
     requested_reference_unit = reference_unit
     path = Path(reference_path).expanduser().resolve()
     trajectory = (load_reference_trajectory(trajectory_path, path, unit=reference_unit)
@@ -977,25 +1033,26 @@ def _multiscale_icp(o3d, reg, moving_points: np.ndarray, fixed_points: np.ndarra
                     on_progress: Optional[ProgressHook], on_log: Optional[LogHook]) -> Tuple[np.ndarray, List[Dict]]:
     matrix = np.asarray(initial, dtype=np.float64).reshape(4, 4)
     stages: List[Dict] = []
-    for index, distance in enumerate(settings.icp_scales_m):
-        voxel = max(distance / 3.0, settings.voxel_m / 2.0)
+    stages_to_run = settings.fine_stages()
+    for index, stage in enumerate(stages_to_run):
+        voxel, radius, distance = stage.voxel_m, stage.normal_radius_m, stage.distance_m
         moving = _pcd(o3d, {"xyz": moving_points}).voxel_down_sample(voxel)
         fixed = _pcd(o3d, {"xyz": fixed_points}).voxel_down_sample(voxel)
-        radius = max(settings.normal_radius_m, voxel * 2.5)
         fixed.estimate_normals(o3d.geometry.KDTreeSearchParamHybrid(radius=radius, max_nn=60))
         moving.estimate_normals(o3d.geometry.KDTreeSearchParamHybrid(radius=radius, max_nn=60))
         result = reg.registration_icp(
             moving, fixed, float(distance), matrix,
             reg.TransformationEstimationPointToPlane(),
-            reg.ICPConvergenceCriteria(max_iteration=settings.max_iter))
+            reg.ICPConvergenceCriteria(max_iteration=stage.max_iter))
         matrix = np.asarray(result.transformation, dtype=np.float64)
         row = {"distance_m": float(distance), "voxel_m": float(voxel),
+               "normal_radius_m": radius, "max_iter": stage.max_iter,
                "fitness": float(result.fitness), "rmse_m": float(result.inlier_rmse),
                "points_moving": len(moving.points), "points_fixed": len(fixed.points)}
         stages.append(row)
         _log(on_log, "INFO", f"ICP {distance*1000:g}mm：fitness={row['fitness']:.3f} "
                               f"rmse={row['rmse_m']*1000:.2f}mm")
-        _progress(on_progress, 55 + int(35 * (index + 1) / len(settings.icp_scales_m)),
+        _progress(on_progress, 55 + int(35 * (index + 1) / len(stages_to_run)),
                   f"ICP {distance * 1000:g} mm")
     return matrix, stages
 
@@ -1034,6 +1091,13 @@ def registration_fit_passed(metrics: Dict) -> bool:
         within = float(metrics["within_10mm"])
     except (KeyError, TypeError, ValueError):
         return False
+    if metrics.get('kind') == 'visible_point_to_mesh':
+        minimum = metrics.get('minimum_matches', 1)
+        p95 = metrics.get('p95_mm')
+        if (metrics.get('geometry_rank', 0) < 6 or metrics.get('count', 0) < minimum
+                or (metrics.get('reverse_coverage') or {}).get('count', 0) < minimum
+                or p95 is None or not 0 <= float(p95) <= 20.):
+            return False
     return 0 <= median <= 10.0 and 0.5 <= within <= 1.0
 
 
@@ -1043,6 +1107,95 @@ def source_points_in_roi(points, source_roi):
         return points
     low, high = np.sort(np.asarray(source_roi, dtype=np.float64).reshape(2, 3), axis=0)
     return points[np.all((points >= low) & (points <= high), axis=1)]
+
+
+def _register_mesh(o3d, reg, source, reference, source_points, working_reference, settings,
+                   source_roi, initial_transform, manual, on_progress, on_log):
+    from calib.reference_mesh import MeshFitError, MeshMatcher
+
+    views = source.get('views') or ()
+    expected = source.get('expected_views') or len(views)
+    if views:
+        _log(on_log, 'INFO', f'Mesh 可见性使用原始深度和拼接相机位姿 {len(views)}/{expected} 帧')
+    else:
+        _log(on_log, 'WARN', '源云缺少原始深度或相机位姿，按现场点云支持区域匹配；理论可见率为未知')
+    try:
+        matcher = MeshMatcher(o3d, reference, source_points, views, source_roi, expected_views=expected)
+    except MeshFitError as exc:
+        raise ReferenceRegistrationError(str(exc)) from exc
+    min_matches = max(20, min(100, settings.min_points // 3))
+    if len(matcher.eval_points) < min_matches:
+        raise ReferenceRegistrationError('当前源云区域的有效测量点不足，无法评价 Mesh 配准')
+
+    candidates = []
+    if manual is not None:
+        manual = validate_rigid_matrix(manual, 'T_reference_from_base_manual')
+        candidates.append({'name': '手动 T_reference_from_base', 'matrix': transforms.invert(manual)})
+    else:
+        if initial_transform is not None:
+            matrix = validate_rigid_matrix(initial_transform, 'T_base_from_reference_initial')
+            candidates.append({'name': '用户初值', 'matrix': matrix})
+        if settings.use_global:
+            _progress(on_progress, 16, 'FPFH 全局初值')
+            reference_down, reference_feature = _prepare_feature(o3d, reg, working_reference, settings)
+            source_down, source_feature = _prepare_feature(o3d, reg, source_points, settings)
+            candidates.extend(_global_candidates(o3d, reg, reference_down, source_down,
+                                                 reference_feature, source_feature, settings, on_log))
+    if not candidates:
+        raise ReferenceRegistrationError('请选择手动初值或启用 FPFH 全局粗配准')
+
+    _progress(on_progress, 51, '检查现场点云与模板的可见重叠')
+    for candidate in candidates:
+        try:
+            count, median = matcher.candidate_score(transforms.invert(candidate['matrix']),
+                                                     settings.global_distance_m)
+        except MeshFitError:
+            count, median = 0, math.inf
+        candidate['visible_matches'] = count
+        candidate['visible_median_mm'] = median * 1000 if math.isfinite(median) else None
+    candidates.sort(key=lambda item: (-item['visible_matches'],
+                                      math.inf if item['visible_median_mm'] is None else item['visible_median_mm']))
+    stages = settings.fine_stages()
+
+    def on_step(i, row):
+        _progress(on_progress, 55 + int(34 * (i + 1) / len(stages)), f'可见区 Point-to-Mesh 精配准 {i+1}/{len(stages)}')
+        _log(on_log, 'INFO', f"Mesh 精配准第 {i+1} 级 · 对应 {row['matches']:,} · "
+                            f"迭代 {row['iterations']} · 几何秩 {row['rank']}/6")
+
+    best = None
+    for candidate in candidates[:3]:
+        if candidate['visible_matches'] < min_matches and manual is None:
+            continue
+        try:
+            ref_from_base, report = matcher.refine(transforms.invert(candidate['matrix']), stages,
+                                                   min_matches=min_matches, on_step=on_step)
+            metrics, visible_points = matcher.evaluate(ref_from_base, report, min_matches=min_matches)
+        except MeshFitError as exc:
+            _log(on_log, 'WARN', f"{candidate['name']} · {exc}")
+            continue
+        candidate['final_metrics'] = metrics
+        good = registration_fit_passed(metrics)
+        score = (not good, -metrics['count'] * metrics['within_10mm'],
+                 math.inf if metrics['p95_mm'] is None else metrics['p95_mm'])
+        if best is None or score < best[0]:
+            best = score, ref_from_base, report, metrics, visible_points, candidate
+    if best is None:
+        raise ReferenceRegistrationError('当前初值下没有足够的可见重叠，请先手动粗对齐或框出现场工件')
+    _, ref_from_base, report, metrics, visible_points, chosen = best
+    base_from_ref = transforms.invert(ref_from_base)
+    correction = ref_from_base @ transforms.invert(manual) if manual is not None else None
+    _progress(on_progress, 100, '可见区 Point-to-Mesh 配准完成')
+    return {'mode': 'manual_visible_point_to_mesh' if manual is not None else 'automatic_visible_point_to_mesh',
+            'T_base_from_reference': base_from_ref, 'T_reference_from_base': ref_from_base,
+            'T_reference_from_base_manual': manual, 'T_reference_correction': correction,
+            'reference_aligned': transform_points(reference['xyz'], base_from_ref),
+            'reference_visible_aligned': transform_points(visible_points, base_from_ref),
+            'source_aligned_reference': transform_points(source_points, ref_from_base),
+            'source_points_used': source_points,
+            'source_roi': None if source_roi is None else np.asarray(source_roi).tolist(),
+            'coarse': {key: value for key, value in chosen.items() if key != 'matrix'},
+            'candidates': [{key: value for key, value in item.items() if key != 'matrix'} for item in candidates],
+            'icp': report, 'metrics': metrics, 'settings': settings}
 
 
 def register_clouds(source: Dict, reference: Dict, *,
@@ -1078,6 +1231,11 @@ def register_clouds(source: Dict, reference: Dict, *,
         o3d, source_points, reference, settings, on_log)
     sampling_result = ({"reference_sampling": sampling, "reference_points_used": working_reference}
                        if sampling is not None else {})
+    if 'triangles' in reference:
+        result = _register_mesh(o3d, reg, source, reference, source_points, working_reference, settings,
+                                source_roi, initial_transform, manual_transform_reference_from_base,
+                                on_progress, on_log)
+        return {**result, **sampling_result, 'elapsed_s': time.monotonic() - started}
 
     # 手动粗对齐路径：严格照用户定义，先把 D405/base 云搬进 reference 系，再 ICP。
     if manual_transform_reference_from_base is not None:
@@ -1545,6 +1703,8 @@ def export_results(output_dir, *, source: Dict, reference: Dict, registration: D
         "base_position_compensation": _jsonable(compensation),
         "source": source.get("path"),
         "reference": reference.get("path"),
+        "reference_sha256": reference.get("sha256"),
+        "reference_scale": reference.get("scale"),
         "T_base_from_reference": matrix.tolist(),
         "T_reference_from_base": transforms.invert(matrix).tolist(),
         "T_reference_from_base_manual": _jsonable(

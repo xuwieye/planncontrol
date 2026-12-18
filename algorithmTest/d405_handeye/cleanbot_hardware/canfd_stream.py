@@ -65,10 +65,14 @@ def samples_for(plan,cancel):
 
 
 def execute(client,program,checked,program_path,cancelled,on_point,mark_started,
-            *,runner_factory=NativeRunner,feedback_factory=UDPFeedback,validated_bundle=None):
+            *,runner_factory=NativeRunner,feedback_factory=UDPFeedback,validated_bundle=None,visual_servo=None):
     from .continuous_execution_plan import prepare
     from .program_snapshot import ValidatedEditorBundle
     validate(program,client.require());cfg=client.config
+    observer=None
+    if visual_servo is not None:
+        from .canfd_observe import CanfdObserver,observe_options
+        visual_servo=observe_options(cfg.execution_mode,visual_servo)
     phase_index=checked.get('phase_index')
     motion_program=program_for_execution(program,phase_index)
     phase_scope={} if phase_index is None else {'phase_index':phase_index}
@@ -175,8 +179,9 @@ def execute(client,program,checked,program_path,cancelled,on_point,mark_started,
         samples=timed('prepare_samples',lambda:samples_for(plan,cancelled));stopped()
         from .canfd_tcp_speed import summarize
         from .offline_kinematics import Arm
+        model=Arm(bundle.path.parent/'models/physical_model.urdf')
         tcp_speed=timed('prepare_tcp_speed_preview',lambda:summarize(plan,
-            Arm(bundle.path.parent/'models/physical_model.urdf'),bundle.program['tool_tcp_mm_deg'],
+            model,bundle.program['tool_tcp_mm_deg'],
             cancelled,samples=samples))
         plan['planned_tcp_speed']=tcp_speed
         summary['planned_tcp_speed']=tcp_speed
@@ -197,6 +202,17 @@ def execute(client,program,checked,program_path,cancelled,on_point,mark_started,
             summary.update(direct_path_audit=direct_audit,direct_dynamics=plan['direct_dynamics'],
                            selected_speed_applied_in_time_plan_once=False,
                            selected_speed_applied_as_direct_command_limits=True)
+        if visual_servo is not None:
+            stopped()
+            observer=timed('prepare_visual_observation',lambda:CanfdObserver(
+                visual_servo,bundle,model,samples,cancelled,folder))
+            summary['visual_servo']=observer.report
+            summary.update(program_sha256=bundle.digest,phase_index=phase_index)
+            if len(plan['knots']) > 1 and plan['knots'][0]['phase']=='actual_entry':
+                observer.inspection_entry_end = plan['knots'][1]['tick']
+            stopped()
+            timed('open_visual_depth',observer.open)
+            stopped()
         timed('final_file_validation',lambda:bundle.verify(digest=plan['source_program_sha256']))
         if hasattr(runner,'activate_timing'):
             timed('activate_temporary_cpu_latency_request',runner.activate_timing)
@@ -216,6 +232,7 @@ def execute(client,program,checked,program_path,cancelled,on_point,mark_started,
                     try:message=telemetry.get(timeout=.02)
                     except queue.Empty:continue
                     state,detail=message
+                    if observer is not None:observer.publish(detail)
                     emit(state,detail.pop('stage'),**detail)
             except BaseException as error:
                 failures.append(error);runner.cancel();ready.set()
@@ -266,6 +283,7 @@ def execute(client,program,checked,program_path,cancelled,on_point,mark_started,
                         checker=client._feedback_restriction_model
                         if checker is not None and now-last_emit>=.05:checker.check_state(state['joint'])
                     runner.feedback(int(state['_feedback_monotonic']*1e9),stable>=3)
+                    if observer is not None:observer.push(state,sent)
                     with fresh_feedback:
                         latest[0]=state;fresh_feedback.notify_all()
                     ready.set()
@@ -290,6 +308,10 @@ def execute(client,program,checked,program_path,cancelled,on_point,mark_started,
             if time.monotonic()>deadline:raise RobotError('2s内未收到有效UDP反馈；未透传')
         if failures:raise RobotError('CANFD反馈准备失败：'+str(failures[0]))
         stopped()
+        if observer is not None:
+            observer.start_observing()
+            timed('prestart_visual_observation',lambda:observer.wait_ready(lambda:cancelled() or bool(failures)))
+            stopped()
         # Hold the same SDK lock across native execution: no TCP getters or
         # other commands may interrupt the timed sender. stop() cancels native
         # BEFORE waiting for this lock, so software stop is not deadlocked.
@@ -317,6 +339,8 @@ def execute(client,program,checked,program_path,cancelled,on_point,mark_started,
                         break
                     if now>=deadline:raise RobotError('CANFD启动前2s未获得新鲜UDP反馈；未透传')
                     fresh_feedback.wait(.01)
+            if observer is not None and not observer.ready():
+                raise RobotError('普通轨迹视觉观测启动时缺少新鲜深度与关节反馈，未透传')
             stopped();client._canfd_native=runner
             # Latch a stop racing with runner registration.
             if cancelled():runner.cancel();stopped()
@@ -373,6 +397,13 @@ def execute(client,program,checked,program_path,cancelled,on_point,mark_started,
             if primary is None:raise
         finally:
             if monitor is None or not monitor.is_alive():runner.close()
+            if observer is not None:
+                try:observer.close()
+                except Exception as error:
+                    summary['visual_cleanup_error']=str(error)
+                    if primary is None:raise
+                if 'visual_cleanup_error' not in summary:
+                    observer.finish_inspection(folder,summary)
             if plan is not None and 'folder' in locals():
                 try:(folder/'execution_summary.json').write_text(json.dumps(summary,ensure_ascii=False,allow_nan=False),encoding='utf-8')
                 except Exception as error:

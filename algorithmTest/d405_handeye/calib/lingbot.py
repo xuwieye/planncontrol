@@ -11,10 +11,8 @@
 
 输入与原始云**同源**：彩色取 ``color_00.jpg``、深度取 ``depth_0*.png`` 的逐像素中位
 （与采集建云用同一份中位图，见 :func:`calib.cloud.median_depth`），所以逐像素可比。
-模型在彩色分辨率上推理（深度最近邻放大到彩色网格 + 彩色内参归一化），输出深度就在彩色网格上，
-于是点云**直接用彩色内参 + SDK 畸变模型反投影**（不再做 depth→color 外参变换），
-取色按像素恒等映射；反投影走 SDK
-（``inverse_brown_conrady`` 在 1280×720 角落与纯小孔能差 ~40px，不能装看不见）。
+模型在彩色网格上推理。Gemini 深度用标定参数投影到彩色，历史 D405 样本沿用最近邻缩放。
+输出按彩色内参与各自的畸变模型反投影，取色按彩色像素索引。
 
 与上游推理示例的差异（有意为之）：
 
@@ -51,6 +49,7 @@ if str(getattr(config, "LINGBOT_HF_ENDPOINT", "") or "").strip():
 
 from calib import cloud
 from calib.dataset import atomic_write_json
+from camera import OPENCV_DISTORTION
 
 #: 优化深度文件名（样本目录内；彩色网格、uint16 × depth_scale = 米）
 LINGBOT_DEPTH_FILE = "lingbot_depth.png"
@@ -314,21 +313,22 @@ def refine_sample(sample_dir, *, overwrite: bool = False,
     height, width = color_bgr.shape[:2]
     color_rgb = cv2.cvtColor(color_bgr, cv2.COLOR_BGR2RGB)
 
-    depth_m = median.astype(np.float32)
-    scale = float(camera.get("depth_scale_m") or 0.0)
-    if scale <= 0:
-        scale = float(cloud.DEFAULT_DEPTH_SCALE_M)
-        if on_log is not None:
-            on_log("WARN", f"会话里没记 depth_scale_m，按 D405 常见值 {scale:g} m/单位算"
-                           "（数值可能差 10 倍，请核对）")
-    depth_m *= np.float32(scale)
-    if depth_m.shape != (height, width):
-        if on_log is not None:
-            on_log("INFO", f"深度 {depth_m.shape[1]}x{depth_m.shape[0]} ≠ 彩色 "
-                           f"{width}x{height} → 最近邻放大到彩色网格（模型输入口径）")
-        depth_m = cv2.resize(depth_m, (width, height), interpolation=cv2.INTER_NEAREST)
-
     intr = _color_intrinsics(camera, width, height, on_log=on_log)
+    scale = float(camera.get("depth_scale_m") or 0.0)
+    if intr.get("model") == OPENCV_DISTORTION:
+        depth_m = _gemini_color_depth(median, camera, intr, width, height)
+    else:
+        if scale <= 0:
+            scale = float(cloud.DEFAULT_DEPTH_SCALE_M)
+            if on_log is not None:
+                on_log("WARN", f"会话里没记 depth_scale_m，按 D405 常见值 {scale:g} m/单位算"
+                               "（数值可能差 10 倍，请核对）")
+        depth_m = median.astype(np.float32) * np.float32(scale)
+        if depth_m.shape != (height, width):
+            if on_log is not None:
+                on_log("INFO", f"深度 {depth_m.shape[1]}x{depth_m.shape[0]} ≠ 彩色 "
+                               f"{width}x{height} → 最近邻放大到彩色网格（模型输入口径）")
+            depth_m = cv2.resize(depth_m, (width, height), interpolation=cv2.INTER_NEAREST)
 
     # ---------------------------------------------------------- 推理（OOM 阶梯降级）
     mdl = model if model is not None else get_model(on_log=on_log, device=device)
@@ -415,7 +415,7 @@ def refine_sample(sample_dir, *, overwrite: bool = False,
             "valid_fraction": round(float(valid.size) / max(1, pred.size), 4),
         },
         "note": "由 calib/lingbot.py 生成：深度=color 网格上的模型输出，"
-                "点云=彩色内参 + SDK 畸变反投影（RGB 光轴系，与 cloud_00.npz 同系）",
+                "点云按彩色内参及畸变模型反投影（RGB 光轴系，与 cloud_00.npz 同系）",
     }
     scan_path = folder / "scan.json"
     payload = _read_json(scan_path)
@@ -505,6 +505,28 @@ def _color_intrinsics(camera: Dict, width: int, height: int,
     return intr
 
 
+def _gemini_color_depth(median, camera: Dict, color: Dict, width: int, height: int) -> np.ndarray:
+    """将原始深度映射到有畸变的彩色图，重合像素保留离相机最近的深度。"""
+    matrix = cloud.depth_to_color_matrix(camera.get("extrinsics"))
+    depth = (camera.get("streams") or {}).get("depth") or {}
+    if matrix is None or depth.get("model") != OPENCV_DISTORTION:
+        raise LingbotError("Gemini 336L 样本缺少深度内参或深度到彩色外参")
+    try:
+        xyz, _ = cloud.depth_points(median, depth, camera.get("depth_scale_m"))
+    except cloud.CloudError as exc:
+        raise LingbotError(str(exc)) from exc
+    xyz = cloud.transform(xyz, matrix)
+    uv, valid, _ = cloud.project_to_color(xyz, color)
+    u, v = np.rint(uv[valid]).astype(np.int64).T
+    keep = (u >= 0) & (u < width) & (v >= 0) & (v < height)
+    if not keep.any():
+        raise LingbotError("Gemini 336L 深度未能投影到彩色画面")
+    grid = np.full((height, width), np.inf, dtype=np.float32)
+    np.minimum.at(grid, (v[keep], u[keep]), xyz[valid, 2][keep])
+    grid[~np.isfinite(grid)] = 0.0
+    return grid
+
+
 def _cloud_params(scan: Dict) -> Tuple[int, Sequence[float]]:
     """样本建云参数（与原始 ``cloud_00.npz`` 对齐：像素步长、深度范围）。"""
     info = dict(scan.get("cloud") or {})
@@ -550,6 +572,10 @@ def _deproject_color_grid(depth_m: np.ndarray, intrinsics: Dict, *, stride: int,
     empty = (np.zeros((0, 3), dtype=np.float64), np.zeros((0, 2), dtype=np.float64))
     if z.size == 0:
         return empty
+
+    if intrinsics.get("model") == OPENCV_DISTORTION:
+        uv = np.column_stack((u, v))
+        return cloud.deproject_opencv(uv, z, intrinsics), uv
 
     restored = cloud.rs_intrinsics(dict(intrinsics))
     if restored is not None:
