@@ -721,7 +721,7 @@ class MainWindow(QMainWindow):
             self.camera_worker.submit("scan_release", camera_released.set)
             worker = WorkflowWorker(
                 request["config_path"], runner, handeye, sequence,
-                self.trajectory_panel.service, request["confirmations"],
+                self.trajectory_panel.service,
                 camera_released=camera_released, live_stream=self._live_stream, parent=self)
         except Exception as error:
             self._workflow_pending = None

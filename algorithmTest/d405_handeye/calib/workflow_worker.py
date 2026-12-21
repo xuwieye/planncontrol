@@ -16,7 +16,7 @@ class WorkflowWorker(QThread):
     completed = pyqtSignal(object)
     failed = pyqtSignal(str)
 
-    def __init__(self, config_path, runner, handeye, sequence, service, confirmations,
+    def __init__(self, config_path, runner, handeye, sequence, service,
                  camera_released=None, live_stream=None, parent=None):
         super().__init__(parent)
         self.config_path = config_path
@@ -24,7 +24,6 @@ class WorkflowWorker(QThread):
         self.handeye = handeye
         self.sequence = sequence
         self.service = service
-        self.confirmations = dict(confirmations)
         self.camera_released = camera_released
         self.live_stream = live_stream
 
@@ -47,10 +46,9 @@ class WorkflowWorker(QThread):
             config = WorkflowConfig.load(self.config_path)
             result = run_all(
                 config,
-                capture_confirmed=self.confirmations.get("capture") == "RUN_REAL_CAPTURE",
-                operator_confirmed=self.confirmations.get("operator") == "RUN_REAL_HARDWARE",
-                controller_identity_confirmed=(
-                    self.confirmations.get("controller") == "CONTROLLER_ID_CONFIRMED"),
+                capture_confirmed=True,
+                operator_confirmed=True,
+                controller_identity_confirmed=True,
                 service=self.service,
                 capture_runner=self.runner,
                 handeye=self.handeye,

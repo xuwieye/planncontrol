@@ -14,7 +14,6 @@ from PyQt5.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QLineEdit,
-    QMessageBox,
     QPlainTextEdit,
     QPushButton,
     QSpinBox,
@@ -113,23 +112,6 @@ class WorkflowPanel(QWidget):
             motion_layout.addWidget(control, 0, column * 2 + 1)
         layout.addWidget(motion_group)
 
-        auth_group = QGroupBox("本次执行确认")
-        auth_layout = QGridLayout(auth_group)
-        self.capture_token = QLineEdit()
-        self.capture_token.setPlaceholderText("输入 RUN_REAL_CAPTURE")
-        self.operator_token = QLineEdit()
-        self.operator_token.setPlaceholderText("输入 RUN_REAL_HARDWARE")
-        self.controller_token = QLineEdit()
-        self.controller_token.setPlaceholderText("输入 CONTROLLER_ID_CONFIRMED")
-        for row, (label, edit) in enumerate((
-            ("允许④移动机械臂采图", self.capture_token),
-            ("允许⑧真机执行", self.operator_token),
-            ("已核对现场控制器身份", self.controller_token),
-        )):
-            auth_layout.addWidget(QLabel(label), row, 0)
-            auth_layout.addWidget(edit, row, 1)
-        layout.addWidget(auth_group)
-
         controls = QHBoxLayout()
         self.run_button = QPushButton("执行 ④→⑤→⑥→⑧")
         self.run_button.setObjectName("btn_primary")
@@ -226,26 +208,9 @@ class WorkflowPanel(QWidget):
     def request_run(self):
         if not self.save_config():
             return
-        confirmations = {
-            "capture": self.capture_token.text().strip(),
-            "operator": self.operator_token.text().strip(),
-            "controller": self.controller_token.text().strip(),
-        }
-        expected = {
-            "capture": "RUN_REAL_CAPTURE",
-            "operator": "RUN_REAL_HARDWARE",
-            "controller": "CONTROLLER_ID_CONFIRMED",
-        }
-        if confirmations != expected:
-            QMessageBox.warning(self, "确认内容不完整", "请逐项输入页面提示的本次确认字符串。")
-            return
         self.output.clear()
-        self.capture_token.clear()
-        self.operator_token.clear()
-        self.controller_token.clear()
         self.run_requested.emit({
             "config_path": str(Path(self.config_path.text().strip()).expanduser().resolve()),
-            "confirmations": confirmations,
         })
 
     def _browse_config(self):
@@ -271,7 +236,6 @@ class WorkflowPanel(QWidget):
         self._busy = bool(running)
         for control in (self.config_path, self.browse_config, self.load_button,
                         self.save_button, self.sync_button, self.run_button,
-                        self.capture_token, self.operator_token, self.controller_token,
                         self.robot_ip, self.robot_port, self.speed_percent, self.frequency_hz,
                         *self.path_edits.values()):
             control.setEnabled(not self._busy)
