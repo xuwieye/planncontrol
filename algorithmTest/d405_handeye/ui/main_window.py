@@ -57,6 +57,7 @@ from ui.panels.reference_panel import ReferencePanel
 from ui.panels.trajectory_panel import TrajectoryPanel
 from ui.panels.force_control_panel import ForceControlPanel
 from ui.panels.authoring_panel import AuthoringPanel
+from ui.panels.workflow_panel import WorkflowPanel
 from ui.style import COLOR_SUBTLE, COLOR_WARN
 from ui.widgets.motion_bar import MotionBar
 from ui.widgets.safety_dialog import SafetyDialog
@@ -80,7 +81,7 @@ from robot.state_poller import StatePoller
 from utils import transforms, units
 
 WINDOW_TITLE = f"{config.CAMERA_NAME} 手眼标定工具 · eye-in-hand"
-VERSION_TEXT = "v0.9 · ⑤配准 · ⑥轨迹编辑 · ⑦力控 · ⑧共享连接执行（默认不运动）"
+VERSION_TEXT = "v0.9 · ⑤配准 · ⑥轨迹编辑 · ⑦力控 · ⑧执行 · ⑨流程"
 
 #: 期望的初始窗口尺寸（逻辑像素）。
 #: ⚠ 这台机器的 Windows 缩放是 200%：实际可用逻辑区域会小很多，
@@ -193,7 +194,7 @@ IMPLEMENTED = {
 #: 执行期间需要把连接页按钮置灰的命令（会真的下发指令的那几条）
 BUSY_COMMANDS = frozenset({
     "connect", "disconnect", "power_on", "power_off", "clear_error",
-    "drag_start", "drag_sensitivity_write", "home",
+    "drag_start", "drag_sensitivity_write", "home", "workflow_connect",
 })
 
 #: 命令名 -> 中文（失败日志用）
@@ -241,6 +242,10 @@ class MainWindow(QMainWindow):
         #: 已请求的未实现功能数（状态栏显示）
         self._pending_count = 0
         self._robot_pending = 0
+        self._workflow_worker = None
+        self._workflow_sequence = None
+        self._workflow_pending = None
+        self._workflow_busy = False
 
         #: 最近一次轮询到的机械臂状态（``ArmClient.get_state()`` 的返回）
         self._state: Dict[str, object] = {}
@@ -309,7 +314,7 @@ class MainWindow(QMainWindow):
         self._shortcut_estop = QShortcut(QKeySequence(Qt.Key_Escape), self)
         self._shortcut_estop.activated.connect(self._on_emergency)
 
-        self.log("INFO", "界面已就绪 —— ⑤配准 · ⑥轨迹编辑 · ⑦力控 · ⑧共享连接执行；启动不自动连接或运动")
+        self.log("INFO", "界面已就绪 —— ⑤配准 · ⑥轨迹编辑 · ⑦力控 · ⑧执行 · ⑨流程；启动不自动连接或运动")
         if not sdk_available():
             self.log("ERROR", f"未找到睿尔曼机械臂 SDK（Robotic-Arm）：{sdk_error()}；连接功能不可用")
         # 扫一次会话列表（③ 求解页的下拉框）：失败不影响其它页面
@@ -356,7 +361,7 @@ class MainWindow(QMainWindow):
         title_box.addWidget(lbl_sub)
 
         self.lbl_banner = QLabel(
-            "⑤配准 · ⑥编辑 · ⑦力控 · ⑧审核执行 · 全程共享连接", header
+            "⑤配准 · ⑥编辑 · ⑦力控 · ⑧审核执行 · ⑨流程串联 · 全程共享连接", header
         )
         self.lbl_banner.setObjectName("lbl_banner")
         self.lbl_banner.setToolTip(
@@ -393,6 +398,7 @@ class MainWindow(QMainWindow):
         self.reference_panel.registration_invalidated.connect(self._invalidate_reference_registration)
         self.trajectory_panel = TrajectoryPanel(self)
         self.force_panel = ForceControlPanel(self)
+        self.workflow_panel = WorkflowPanel(self)
 
         self.tabs = QTabWidget(self)
         # 每页包一层滚动区：窗口不够高时出滚动条，而不是把控件挤到重叠
@@ -404,6 +410,7 @@ class MainWindow(QMainWindow):
         self.tabs.addTab(self.authoring_panel, "⑥ 轨迹编辑与保存")
         self.tabs.addTab(self.force_panel, "⑦ 力控与传感器标定")
         self.tabs.addTab(ScrollPage(self.trajectory_panel), "⑧ 真机执行")
+        self.tabs.addTab(ScrollPage(self.workflow_panel), "⑨ 流程串联")
 
         central = QWidget(self)
         layout = QVBoxLayout(central)
@@ -456,6 +463,9 @@ class MainWindow(QMainWindow):
             panel.action_requested.connect(self._on_action)
         self.reference_panel.trajectory_parameters_changed.connect(
             lambda: setattr(self, "_reference_trajectory", None))
+        self.workflow_panel.run_requested.connect(self._start_workflow)
+        self.workflow_panel.sync_requested.connect(self._sync_workflow_page_values)
+        self.workflow_panel.capture_stop_requested.connect(self._stop_workflow_capture)
 
         # 急停条：这几个动作**主线程直发**，不走命令队列（排在 block=1 运动后面等于失效）
         self.motion_bar.btn_emergency.clicked.connect(self._on_emergency)
@@ -599,6 +609,170 @@ class MainWindow(QMainWindow):
             power = "使能状态未知"
         dragging = " · 拖动中" if self._dragging else ""
         self.lbl_status_left.setText(f"已连接 {self.client.address} · {power}{dragging}")
+
+    def _sync_workflow_page_values(self) -> None:
+        values = dict(self.workflow_panel.values)
+        current_calibration = self.stitch_panel.current_calib()
+        if current_calibration:
+            calibration_path = Path(current_calibration)
+            values["handeye_result"] = str(
+                calibration_path if calibration_path.is_file() else calibration_path / "result.json")
+        loaded_reference = self.reference_panel._loaded
+        if loaded_reference is not None:
+            loaded_path = str((loaded_reference.get("reference") or {}).get("path") or "")
+            if loaded_path and Path(loaded_path).is_file():
+                values["reference_mesh"] = loaded_path
+        manual_path = self.reference_panel.edit_manual_config.text().strip()
+        if self.reference_panel.chk_manual_alignment.isChecked() and Path(manual_path).is_file():
+            values["manual_alignment"] = manual_path
+        values["registration_output"] = self.reference_panel.edit_output.text().strip()
+        values["registration_file"] = str(Path(values["registration_output"]) / "registration.json")
+        values["model_root"] = str(self.trajectory_panel.data_root)
+        values["capture"] = self.stitch_panel.settings()
+        values["robot_ip"] = (self.client.address.rsplit(":", 1)[0]
+                              if self.client.connected else self.workflow_panel.robot_ip.text().strip())
+        values["robot_port"] = (int(self.client.address.rsplit(":", 1)[1])
+                                if self.client.connected else self.workflow_panel.robot_port.value())
+        values["speed_percent"] = int(self.trajectory_panel.window.speed.value())
+        values["frequency_hz"] = int(self.trajectory_panel.service.config.canfd_frequency_hz)
+        values["canfd_interpolate_points"] = bool(
+            self.trajectory_panel.compact.canfd_interpolation.isChecked())
+        values["tool_tcp_mm_deg"] = list(self.trajectory_panel.service.settings["tool_tcp_mm_deg"])
+        values["tool_geometry_mm"] = dict(self.trajectory_panel.service.settings["tool_geometry_mm"])
+        values["base_installation_pose_mm_deg"] = list(
+            self.trajectory_panel.service.settings["base_installation_pose_mm_deg"])
+        self.workflow_panel.set_values_from_pages(values)
+        self.workflow_panel.save_config()
+
+    def _start_workflow(self, request: dict) -> None:
+        if self._workflow_busy or self._workflow_pending is not None:
+            self.workflow_panel.failed("⑨流程已经在运行")
+            return
+        if self.force_panel.owns_controller or self.trajectory_panel.owns_controller:
+            self.workflow_panel.failed("⑦或⑧仍在执行任务")
+            return
+        if self._dragging or self._robot_pending:
+            self.workflow_panel.failed("请先停止拖动示教，并等待①页操作结束")
+            return
+        for name in ("_capture_worker", "_stitch_worker", "_solve_worker", "_reference_worker"):
+            worker = getattr(self, name, None)
+            if worker is not None and worker.isRunning():
+                self.workflow_panel.failed("当前有采集、配准或求解任务运行")
+                return
+
+        from workflow_pipeline import WorkflowConfig
+
+        try:
+            workflow_config = WorkflowConfig.load(request["config_path"])
+            workflow_config.values["capture"] = self.stitch_panel.settings()
+            from trajectory_editor.core import atomic_write
+            atomic_write(request["config_path"], json.dumps(
+                workflow_config.values, ensure_ascii=False, indent=2) + "\n")
+            for key in ("positions_file", "handeye_result", "reference_mesh",
+                        "manual_alignment", "first_ik_report", "restriction_points"):
+                workflow_config.file(key)
+            workflow_config.directory("model_root")
+            target_ip = str(workflow_config.get("robot_ip", "")).strip()
+            target_port = int(workflow_config.get("robot_port", 8080))
+            if not target_ip or not 1 <= target_port <= 65535:
+                raise ValueError("⑨配置中的机械臂 IP 或端口无效")
+        except Exception as error:
+            self.workflow_panel.failed(str(error))
+            return
+
+        if self.client.connected:
+            target = f"{target_ip}:{target_port}"
+            if self.client.address != target:
+                self.workflow_panel.failed(
+                    f"①当前连接是 {self.client.address}，流程配置为 {target}。请先断开或修正配置。")
+                return
+            self._workflow_pending = dict(request)
+            self._begin_workflow_run()
+            return
+
+        self._workflow_pending = dict(request)
+        self.workflow_panel.set_running(True)
+        self.workflow_panel.set_stage("正在连接流程配置中的机械臂…")
+        self._submit("workflow_connect", self._connect_job, target_ip, target_port)
+
+    def _begin_workflow_run(self) -> None:
+        request = self._workflow_pending
+        if request is None:
+            return
+        self._workflow_pending = None
+        from calib.cloud import load_handeye
+        from calib.stitch import StitchSettings
+        from calib.stitch_positions import ScanSequence
+        from calib.workflow_worker import WorkflowWorker
+        from ui.panels.stitch_positions import read_position_file
+        from workflow_pipeline import WorkflowConfig
+
+        try:
+            workflow_config = WorkflowConfig.load(request["config_path"])
+            positions, _names, speed = read_position_file(workflow_config.file("positions_file"))
+            handeye = load_handeye(workflow_config.file("handeye_result"))
+            settings = StitchSettings.from_params(workflow_config.get("capture", {}))
+            self._do_stitch_new_session({})
+            runner = self._stitch_runner_for(settings)
+            sequence = ScanSequence(runner, positions, speed, True, start_index=1)
+            self._pause_previews()
+            from threading import Event
+            camera_released = Event()
+            self.camera_worker.submit("scan_release", camera_released.set)
+            worker = WorkflowWorker(
+                request["config_path"], runner, handeye, sequence,
+                self.trajectory_panel.service, request["confirmations"],
+                camera_released=camera_released, live_stream=self._live_stream, parent=self)
+        except Exception as error:
+            self._workflow_pending = None
+            self._resume_previews()
+            self.workflow_panel.failed(str(error))
+            return
+
+        self._workflow_busy = True
+        self._workflow_sequence = sequence
+        self._workflow_worker = worker
+        self.workflow_panel.set_running(True)
+        self.workflow_panel.set_stage("准备④自动采图拼接…", capture=True)
+        self._sync_trajectory_ownership()
+        worker.stage.connect(self._on_workflow_stage)
+        worker.log.connect(self._on_workflow_log)
+        worker.progress.connect(lambda percent, text: self.workflow_panel.append_output(
+            f"④ {percent}% {text}"))
+        worker.completed.connect(self._on_workflow_completed)
+        worker.failed.connect(self._on_workflow_failed)
+        worker.finished.connect(self._on_workflow_thread_finished)
+        worker.start()
+
+    def _stop_workflow_capture(self) -> None:
+        sequence = self._workflow_sequence
+        if sequence is None:
+            return
+        sequence.cancelled.set()
+        self.workflow_panel.set_stage("正在停止当前采图并保存已完成点位…", capture=True)
+
+    def _on_workflow_stage(self, text: str, capture: bool) -> None:
+        self.workflow_panel.set_stage(text, capture=capture)
+        self.log("INFO", f"⑨ {text}")
+        self._sync_trajectory_ownership()
+
+    def _on_workflow_log(self, level: str, message: str) -> None:
+        self.workflow_panel.append_output(f"[{level}] {message}")
+        self.log(level, f"⑨ {message}")
+
+    def _on_workflow_completed(self, result) -> None:
+        self.workflow_panel.finished(result)
+
+    def _on_workflow_failed(self, message: str) -> None:
+        self.workflow_panel.failed(message)
+        self.log("ERROR", f"⑨流程失败：{message}")
+
+    def _on_workflow_thread_finished(self) -> None:
+        self._workflow_busy = False
+        self._workflow_sequence = None
+        self._workflow_worker = None
+        self._sync_trajectory_ownership()
+        self._resume_previews()
 
     # ------------------------------------------------------------ 连接 / 电源
     def _do_connect(self, params: dict) -> None:
@@ -822,7 +996,8 @@ class MainWindow(QMainWindow):
 
     @property
     def controller_owned(self):
-        return self.trajectory_panel.owns_controller or (hasattr(self,'force_panel') and self.force_panel.owns_controller)
+        return (self._workflow_busy or self.trajectory_panel.owns_controller or
+                (hasattr(self, 'force_panel') and self.force_panel.owns_controller))
 
     def _sync_trajectory_ownership(self) -> None:
         if hasattr(self,'force_panel'):
@@ -837,8 +1012,10 @@ class MainWindow(QMainWindow):
         if getattr(self, '_trajectory_lock_state', None) == owned:
             return
         self._trajectory_lock_state = owned
-        for panel in (self.connection_panel, self.capture_panel, self.stitch_panel, self.reference_panel):
+        for panel in (self.connection_panel, self.capture_panel, self.solve_panel,
+                      self.stitch_panel, self.reference_panel, self.force_panel):
             panel.setEnabled(not owned)
+        self.trajectory_panel.setEnabled(not self._workflow_busy)
         for control in (self.motion_bar.btn_slow_stop, self.motion_bar.btn_pause,
                         self.motion_bar.btn_continue, self.motion_bar.slider_speed):
             control.setEnabled(not owned)
@@ -854,6 +1031,9 @@ class MainWindow(QMainWindow):
             self.connection_panel.set_busy(True)
 
     def _on_command_succeeded(self, name: str, result) -> None:
+        workflow_connected = name == "workflow_connect"
+        if workflow_connected:
+            name = "connect"
         self._robot_pending = max(0, self._robot_pending - 1)
         if name in {"connect", "disconnect", "power_on", "power_off", "home", "jog"}:
             self.stitch_panel.position_editor.invalidate()
@@ -939,12 +1119,19 @@ class MainWindow(QMainWindow):
             text = "  ".join(f"{float(v):+.1f}" for v in (result or []))
             self.log("INFO", f"回零完成：关节角 {text or '（回读不到，请看①页读数）'}°")
 
+        if workflow_connected and self._workflow_pending is not None:
+            self._begin_workflow_run()
+
     def _on_command_failed(self, name: str, message: str) -> None:
+        workflow_connect_failed = name == "workflow_connect"
         self._robot_pending = max(0, self._robot_pending - 1)
         if name in BUSY_COMMANDS:
             self.connection_panel.set_busy(False)
         if name == "connect":
             self.connection_panel.set_link_failed("连接失败")
+        if workflow_connect_failed:
+            self._workflow_pending = None
+            self.workflow_panel.failed(f"连接机械臂失败：{message}")
         if name == "drag_start":
             self._set_dragging(False)
         if name == "scan_position":
@@ -3251,6 +3438,9 @@ class MainWindow(QMainWindow):
 
     def _on_action(self, cmd: str, label: str, params: dict) -> None:
         """所有面板按钮的唯一落点：安全确认 → 已实现分发 → 未实现记录。"""
+        if self._workflow_busy and cmd.startswith(("arm.", "camera.", "capture.", "stitch.", "force.")):
+            self.log("WARN", "⑨流程正在运行，请等待当前阶段结束")
+            return
         if self._scan_sequence is not None and cmd != "stitch.auto_stop" and cmd.startswith(
                 ("arm.", "camera.", "capture.", "stitch.")):
             self.log("WARN", "④自动采图中，请先停止并等待结束")
@@ -3294,6 +3484,12 @@ class MainWindow(QMainWindow):
     # ============================================================ 退出
     def closeEvent(self, event) -> None:  # noqa: N802 - Qt 命名约定
         """关窗：停定时器 → 中止采集 → 退出拖动 → 停线程 → 断开连接（顺序不能反）。"""
+        if self._workflow_busy:
+            if self._workflow_sequence is not None:
+                self._workflow_sequence.cancelled.set()
+            event.ignore()
+            self.log("WARN", "⑨流程仍在收尾，请等待当前阶段结束后关闭窗口")
+            return
         if self._scan_sequence is not None:
             self._do_stitch_auto_stop({})
             event.ignore()

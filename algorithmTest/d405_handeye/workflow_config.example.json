@@ -1,0 +1,48 @@
+{
+  "schema": "cleanbot.algorithm_workflow.v1",
+  "comment": "Orin 静态路径示例。请按现场实际修改，不把密码写入此文件。",
+  "positions_file": "/mnt/data/xwy/cleanBot/tools/handeye_realsense/d405_handeye/stitch_data/vis1.json",
+  "handeye_result": "/mnt/data/xwy/cleanBot/tools/handeye_realsense/d405_handeye/calib_data/session_20261214_144918/result.json",
+  "merged_cloud": "latest",
+  "reference_mesh": "/mnt/data/xwy/cleanBot/tools/handeye_realsense/d405_handeye/stitch_data/baselink/812.ply",
+  "manual_alignment": "/mnt/data/xwy/cleanBot/tools/handeye_realsense/d405_handeye/stitch_data/baselink/manual_alignment.json",
+  "registration_file": "/mnt/data/xwy/cleanBot/tools/handeye_realsense/d405_handeye/stitch_data/trajectortEditor/registration/registration.json",
+  "registration_output": "/mnt/data/xwy/cleanBot/tools/handeye_realsense/d405_handeye/stitch_data/trajectortEditor/registration",
+  "first_ik_report": "/mnt/data/xwy/cleanBot/tools/handeye_realsense/d405_handeye/stitch_data/trajectortEditor/registration/ik_runs/20261216_150417_a513536c/ik_report.json",
+  "trajectory_geometry": "",
+  "restriction_points": "/mnt/data/xwy/cleanBot/tools/handeye_realsense/d405_handeye/stitch_data/trajectortEditor/restriction_points.json",
+  "model_root": "/mnt/data/xwy/cleanBot/tools/handeye_realsense/d405_handeye/motion_data",
+  "ik_output": "/mnt/data/xwy/cleanBot/tools/handeye_realsense/d405_handeye/stitch_data/trajectortEditor/registration/ik_runs/workflow",
+  "output_root": "/mnt/data/xwy/cleanBot/tools/handeye_realsense/d405_handeye/stitch_data/trajectortEditor/registration/workflow_runs",
+  "source_unit": "m",
+  "reference_unit": "auto",
+  "check_ground": true,
+  "tool_tcp_mm_deg": [0, 0, 330, 0, 0, 0],
+  "tool_geometry_mm": {
+    "shaft_diameter": 20.0,
+    "head_diameter": 50.0,
+    "total_length": 373.0
+  },
+  "base_installation_pose_mm_deg": [0, 0, 1000, 0, 0, 0],
+  "ik_tolerance": {
+    "position_mm": 2.0,
+    "rotation_deg": 2.0
+  },
+  "registration": {
+    "use_global": false,
+    "reference_sampling": "auto",
+    "icp_scales_mm": [15, 7, 4],
+    "icp_voxels_mm": [4, 2, 1.5],
+    "icp_normal_radii_mm": [12, 7, 5],
+    "icp_iterations": [80, 80, 80]
+  },
+  "robot_ip": "10.96.0.20",
+  "robot_port": 8080,
+  "speed_percent": 5,
+  "frequency_hz": 200,
+  "canfd_interpolate_points": true,
+  "visual_servo": {
+    "mode": "observe"
+  },
+  "program": ""
+}

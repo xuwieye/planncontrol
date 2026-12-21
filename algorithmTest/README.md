@@ -18,5 +18,6 @@ Gemini 336L / D405 与七轴机械臂的采集、手眼标定、点云配准、�
 3. 从末端相机采集到轨迹交接的完整步骤见 [操作手册](docs/USER_GUIDE.zh-CN.md)。
 4. 开发、维护和移植时参阅 [架构与算法](docs/ARCHITECTURE.zh-CN.md) 和 [文件格式与项目迁移](docs/DATA_FORMATS.zh-CN.md)。
 5. 专题说明见 [④ LingBot 优化云与 Orin GPU 排查](docs/LINGBOT_ORIN.zh-CN.md)、[⑥ 配准复用逆解与并行通道](docs/REGISTRATION_IK_REUSE.zh-CN.md) 和 [⑧ CANFD 规划与发送](d405_handeye/docs/CANFD_STREAM.md)。
+6. ④→⑤→⑥→⑧ 的可续跑串联入口见 [Gemini 336L 四阶段流程](docs/ALGORITHM_WORKFLOW.md)。入口脚本是 `scripts/run_algorithm_workflow.py`，静态配置样例是 `d405_handeye/workflow_config.example.json`。
 
 现场输入包括同坐标系的参考云和轨迹、正确的手眼外参、机械臂型号与碰撞模型，以及现场工具 TCP。几何文件、逆解报告和关节程序分别对应编辑、验证和⑧加载。导入任一文件都不会触发运动。
