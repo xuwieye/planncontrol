@@ -474,16 +474,25 @@ def _capture_cli(config: WorkflowConfig, confirmed: bool, start_index: int = 1) 
         raise WorkflowError(f"④需要 PyQt5/Gemini GUI 环境：{exc}") from exc
     from calib.cloud import load_handeye
     from calib.stitch import StitchSettings
-    from calib.stitch_positions import ScanSequence
     from ui.main_window import MainWindow
+    import config as app_config
+    if app_config.CAMERA_BACKEND != app_config.GEMINI_BACKEND:
+        raise WorkflowError("当前相机设置不是 Gemini 336L，请设置 CLEANBOT_WRIST_CAMERA=gemini336l")
+    from ui.panels.stitch_positions import read_position_file
+    positions, _names, _speed = read_position_file(config.file("positions_file"))
+    if not 1 <= int(start_index) <= len(positions):
+        raise WorkflowError(f"续采起点需在 1～{len(positions)} 之间")
+    # Validate calibration and all static settings before opening a controller
+    # connection. The real scan authorization is still consumed only by the
+    # ScanSequence instance below.
+    handeye = load_handeye(config.file("handeye_result"))
+    settings = StitchSettings.from_params(config.get("capture", {}))
     app = QApplication.instance() or QApplication([])
     window = MainWindow()
     try:
         info = window.client.connect(str(config.get("robot_ip", "192.168.200.1")),
                                      int(config.get("robot_port", 8080)))
         window._robot_info = dict(info or {})
-        handeye = load_handeye(config.file("handeye_result"))
-        settings = StitchSettings.from_params(config.get("capture", {}))
         runner = window._stitch_runner_for(settings)
         return capture_and_stitch(config, runner=runner, handeye=handeye, confirmed=True,
                                   start_index=start_index)
@@ -496,12 +505,38 @@ def _capture_cli(config: WorkflowConfig, confirmed: bool, start_index: int = 1) 
             app.processEvents()
 
 
+def run_all(config: WorkflowConfig, *, capture_confirmed: bool,
+            operator_confirmed: bool, controller_identity_confirmed: bool,
+            start_index: int = 1, service=None) -> dict[str, Any]:
+    """Run ④→⑤→⑥→⑧ in order, stopping immediately when a stage fails.
+
+    All three one-run confirmations are required before stage ④ begins. The
+    execute function still performs its full controller-side check immediately
+    before dispatch. ``service`` is injectable for offline orchestration tests.
+    """
+    if not (capture_confirmed and operator_confirmed and controller_identity_confirmed):
+        raise WorkflowError("all 需要采图授权、真机运动授权和控制器身份核对三项本次确认")
+    stages = {}
+    stages["capture_stitch"] = _capture_cli(config, True, start_index)
+    print("④ 采图拼接完成", flush=True)
+    stages["registration"] = register(config, source_path=stages["capture_stitch"]["merged_cloud"])
+    print("⑤ Mesh 可见区配准完成", flush=True)
+    stages["ik"] = solve(config, registration_path=stages["registration"]["registration"])
+    print("⑥ IK 与完整路径审核完成", flush=True)
+    stages["execute"] = execute(config, program_path=stages["ik"]["program"], service=service,
+                                 operator_confirmed=True,
+                                 controller_identity_confirmed=True)
+    print("⑧ CANFD 执行完成", flush=True)
+    run = config.new_run("all")
+    return _summary("all", run, stages=stages, completed=True)
+
+
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description="Gemini 336L ④⑤⑥⑧算法流程串联")
     parser.add_argument("--config", type=Path, required=True, help="静态 JSON 配置")
     sub = parser.add_subparsers(dest="command", required=True)
     capture_parser = sub.add_parser("capture-stitch")
-    capture_parser.add_argument("--confirm-capture", choices=["RUN_REAL_CAPTURE"])
+    capture_parser.add_argument("--confirm-capture", choices=["RUN_REAL_CAPTURE"], required=True)
     capture_parser.add_argument("--start-index", type=int, default=1)
     register_parser = sub.add_parser("register")
     register_parser.add_argument("--source", type=Path, help="覆盖配置中的 merged_cloud，可传单帧点云")
@@ -509,9 +544,13 @@ def main(argv=None) -> int:
     solve_parser.add_argument("--registration", type=Path, help="覆盖配置中的 registration_file")
     execute_parser = sub.add_parser("execute")
     execute_parser.add_argument("--program", type=Path, help="覆盖配置中的 program")
-    execute_parser.add_argument("--confirm-operator", choices=["RUN_REAL_HARDWARE"])
-    execute_parser.add_argument("--confirm-controller", choices=["CONTROLLER_ID_CONFIRMED"])
-    sub.add_parser("all", help="仅串联离线⑤⑥；④和⑧仍需分别确认")
+    execute_parser.add_argument("--confirm-operator", choices=["RUN_REAL_HARDWARE"], required=True)
+    execute_parser.add_argument("--confirm-controller", choices=["CONTROLLER_ID_CONFIRMED"], required=True)
+    all_parser = sub.add_parser("all", help="依序执行④采图、⑤配准、⑥审核和⑧ CANFD 真机执行")
+    all_parser.add_argument("--confirm-capture", choices=["RUN_REAL_CAPTURE"], required=True)
+    all_parser.add_argument("--confirm-operator", choices=["RUN_REAL_HARDWARE"], required=True)
+    all_parser.add_argument("--confirm-controller", choices=["CONTROLLER_ID_CONFIRMED"], required=True)
+    all_parser.add_argument("--start-index", type=int, default=1)
     args = parser.parse_args(argv)
     try:
         config = WorkflowConfig.load(args.config)
@@ -526,8 +565,11 @@ def main(argv=None) -> int:
                              operator_confirmed=args.confirm_operator == "RUN_REAL_HARDWARE",
                              controller_identity_confirmed=args.confirm_controller == "CONTROLLER_ID_CONFIRMED")
         else:
-            result = register(config)
-            result = solve(config, registration_path=result["registration"])
+            result = run_all(config,
+                capture_confirmed=args.confirm_capture == "RUN_REAL_CAPTURE",
+                operator_confirmed=args.confirm_operator == "RUN_REAL_HARDWARE",
+                controller_identity_confirmed=args.confirm_controller == "CONTROLLER_ID_CONFIRMED",
+                start_index=args.start_index)
         print(json.dumps(_jsonable(result), ensure_ascii=False, indent=2))
         return 0
     except (WorkflowError, ValueError, OSError, ImportError, RuntimeError) as exc:

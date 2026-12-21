@@ -16,7 +16,8 @@ ROOT = Path(__file__).resolve().parents[1] / "d405_handeye"
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from workflow_pipeline import WorkflowConfig, WorkflowError, _merged_cloud_from_config, execute
+from workflow_pipeline import (WorkflowConfig, WorkflowError, _merged_cloud_from_config,
+                               execute, run_all)
 
 
 def _config(tmp_path: Path, **updates):
@@ -103,6 +104,38 @@ class WorkflowPipelineTests(unittest.TestCase):
     os.utime(old, (time.time() - 10, time.time() - 10))
     cfg = _config(tmp_path, merged_cloud="latest")
     self.assertEqual(_merged_cloud_from_config(cfg), new.resolve())
+
+  def test_all_runs_four_stages_in_order_with_one_call(self):
+    cfg = _config(self.tmp_path)
+    events = []
+    from unittest.mock import patch
+
+    def capture(config, confirmed, start_index):
+      events.append(("④", confirmed, start_index))
+      return {"merged_cloud": "merged.npz"}
+
+    def registration(config, source_path):
+      events.append(("⑤", source_path))
+      return {"registration": "registration.json"}
+
+    def solve_stage(config, registration_path):
+      events.append(("⑥", registration_path))
+      return {"program": "joint_program.json"}
+
+    def execute_stage(config, program_path, service, operator_confirmed,
+                      controller_identity_confirmed):
+      events.append(("⑧", program_path, operator_confirmed, controller_identity_confirmed))
+      return {"completed": True}
+
+    with patch("workflow_pipeline._capture_cli", capture), \
+         patch("workflow_pipeline.register", registration), \
+         patch("workflow_pipeline.solve", solve_stage), \
+         patch("workflow_pipeline.execute", execute_stage):
+      result = run_all(cfg, capture_confirmed=True, operator_confirmed=True,
+                       controller_identity_confirmed=True, start_index=3)
+    self.assertEqual([event[0] for event in events], ["④", "⑤", "⑥", "⑧"])
+    self.assertEqual(events[0], ("④", True, 3))
+    self.assertTrue(result["completed"])
 
 
 if __name__ == "__main__":

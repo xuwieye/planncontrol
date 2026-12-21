@@ -12,21 +12,24 @@
 在 Orin 工程目录执行
 
 ```bash
-python3 scripts/run_algorithm_workflow.py --config d405_handeye/workflow_config.json register
-python3 scripts/run_algorithm_workflow.py --config d405_handeye/workflow_config.json solve
-python3 scripts/run_algorithm_workflow.py --config d405_handeye/workflow_config.json execute \
+python3 scripts/run_algorithm_workflow.py --config d405_handeye/workflow_config.json all \
+  --confirm-capture RUN_REAL_CAPTURE \
   --confirm-operator RUN_REAL_HARDWARE \
   --confirm-controller CONTROLLER_ID_CONFIRMED
 ```
 
-④ 会真实走位，必须单独确认
+这个命令会依次完成④、⑤、⑥和⑧。④每个点都会真实走位，⑧会在审核通过后执行 CANFD 轨迹。任一阶段失败会立即停止，不会跳过检查继续运动。三项确认需要在本次命令中全部提供，不能只靠配置文件授权。
+
+单独调试时仍可逐阶段运行 `capture-stitch`、`register`、`solve` 和 `execute`。只想验证算法时运行 `register` 和 `solve`，这两步不会连接机械臂。
+
+只执行采图拼接阶段的命令是
 
 ```bash
 python3 scripts/run_algorithm_workflow.py --config d405_handeye/workflow_config.json capture-stitch \
   --confirm-capture RUN_REAL_CAPTURE
 ```
 
-`execute` 不接受配置文件里的 `allow_motion` 作为授权。每次执行都必须同时传入操作者授权和现场控制器身份核对字符串。普通测试只运行 `register`、`solve`，不会连接控制器或调用相机。
+`execute` 不接受配置文件里的 `allow_motion` 作为授权。每次执行都必须同时传入操作者授权和现场控制器身份核对字符串。
 
 如果要用带 `scan.json`、法兰位姿和手眼溯源的单帧点云，可以覆盖源文件
 
