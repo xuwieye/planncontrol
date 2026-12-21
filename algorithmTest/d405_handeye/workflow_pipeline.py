@@ -137,7 +137,7 @@ def _summary(stage: str, run: Path, **values: Any) -> dict[str, Any]:
 
 def capture_and_stitch(config: WorkflowConfig, *, runner=None, handeye=None,
                        confirmed: bool = False, start_index: int = 1,
-                       positions=None) -> dict[str, Any]:
+                       positions=None, sequence=None) -> dict[str, Any]:
     """④ auto-capture at ``vis1.json`` positions and directly stitch to Base.
 
     ``runner`` is the already-created :class:`calib.stitch.StitchRunner` from
@@ -157,7 +157,10 @@ def capture_and_stitch(config: WorkflowConfig, *, runner=None, handeye=None,
         raise WorkflowError("④需要 Gemini 336L GUI 已创建的 StitchRunner 和手眼结果对象")
     from calib.stitch_positions import ScanSequence
 
-    sequence = ScanSequence(runner, file_positions, speed, True, start_index=int(start_index))
+    if sequence is None:
+        sequence = ScanSequence(runner, file_positions, speed, True, start_index=int(start_index))
+    elif sequence.runner is not runner:
+        raise WorkflowError("④自动采图序列和 StitchRunner 不匹配")
     captured = sequence.run()
     stitched = runner.stitch_all(handeye, source="raw", save=True)
     if not stitched.get("saved"):
@@ -469,17 +472,20 @@ def _capture_cli(config: WorkflowConfig, confirmed: bool, start_index: int = 1) 
     if not confirmed:
         raise WorkflowError("请使用 --confirm-capture=RUN_REAL_CAPTURE 明确授权④运动")
     try:
+        from PyQt5.QtCore import QEventLoop
         from PyQt5.QtWidgets import QApplication
     except Exception as exc:
         raise WorkflowError(f"④需要 PyQt5/Gemini GUI 环境：{exc}") from exc
     from calib.cloud import load_handeye
     from calib.stitch import StitchSettings
+    from calib.stitch_positions import ScanSequence
+    from calib.stitch_worker import StitchWorker
     from ui.main_window import MainWindow
     import config as app_config
     if app_config.CAMERA_BACKEND != app_config.GEMINI_BACKEND:
         raise WorkflowError("当前相机设置不是 Gemini 336L，请设置 CLEANBOT_WRIST_CAMERA=gemini336l")
     from ui.panels.stitch_positions import read_position_file
-    positions, _names, _speed = read_position_file(config.file("positions_file"))
+    positions, _names, speed = read_position_file(config.file("positions_file"))
     if not 1 <= int(start_index) <= len(positions):
         raise WorkflowError(f"续采起点需在 1～{len(positions)} 之间")
     # Validate calibration and all static settings before opening a controller
@@ -489,15 +495,75 @@ def _capture_cli(config: WorkflowConfig, confirmed: bool, start_index: int = 1) 
     settings = StitchSettings.from_params(config.get("capture", {}))
     app = QApplication.instance() or QApplication([])
     window = MainWindow()
+    worker = None
     try:
         info = window.client.connect(str(config.get("robot_ip", "192.168.200.1")),
                                      int(config.get("robot_port", 8080)))
         window._robot_info = dict(info or {})
         runner = window._stitch_runner_for(settings)
-        return capture_and_stitch(config, runner=runner, handeye=handeye, confirmed=True,
-                                  start_index=start_index)
+        sequence = ScanSequence(runner, positions, speed, True, start_index=int(start_index))
+        # Match the GUI path: let Qt keep dispatching events while the scan
+        # worker owns the robot and Gemini camera for the capture sequence.
+        from threading import Event
+        released = Event()
+        window.camera_worker.submit("workflow_scan_release", released.set)
+
+        def capture_job():
+            deadline = time.monotonic() + 6.0
+            while not released.is_set():
+                if time.monotonic() >= deadline:
+                    raise WorkflowError("相机预览尚未释放，未走位")
+                released.wait(0.03)
+            if getattr(window._live_stream, "opened", False):
+                raise WorkflowError("相机预览流未关闭，未走位")
+            return capture_and_stitch(config, runner=runner, handeye=handeye, confirmed=True,
+                                      start_index=start_index, sequence=sequence)
+
+        worker = StitchWorker(runner, capture_job, parent=window)
+        event_loop = QEventLoop()
+        outcome: dict[str, Any] = {}
+        import signal
+
+        def request_cancel(_signum, _frame):
+            sequence.cancelled.set()
+            print("④ 收到停止请求，正在停止当前点位并保留已保存样本", flush=True)
+
+        previous_handlers = {sig: signal.getsignal(sig) for sig in (signal.SIGINT, signal.SIGTERM)}
+        for sig in previous_handlers:
+            signal.signal(sig, request_cancel)
+
+        def capture_finished(value):
+            outcome["result"] = value
+            event_loop.quit()
+
+        def capture_failed(message):
+            outcome["error"] = str(message)
+            event_loop.quit()
+
+        worker.result.connect(capture_finished)
+        worker.failed.connect(capture_failed)
+        worker.log.connect(lambda level, message: print(f"④ [{level}] {message}", flush=True))
+        worker.state.connect(lambda text, _level: print(f"④ {text}", flush=True))
+        worker.progress.connect(lambda percent, text: print(f"④ {percent}% {text}", flush=True))
+        try:
+            worker.start()
+            event_loop.exec_()
+            worker.wait()
+        finally:
+            if worker.isRunning():
+                sequence.cancelled.set()
+                worker.wait()
+            for sig, handler in previous_handlers.items():
+                signal.signal(sig, handler)
+        if "error" in outcome:
+            raise WorkflowError(f"④自动采图失败：{outcome['error']}")
+        return outcome["result"]
     finally:
         try:
+            if worker is not None and worker.isRunning():
+                if "sequence" in locals():
+                    sequence.cancelled.set()
+                worker.wait()
             if window.client.connected:
                 window.client.disconnect()
         finally:

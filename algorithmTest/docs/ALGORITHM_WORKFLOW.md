@@ -9,18 +9,19 @@
 
 ## 运行
 
-在 Orin 工程目录执行。先保存并正常关闭已打开的手眼窗口，避免两份 GUI 同时占用相机或机械臂。Orin 的 base Python 没有 PyQt5，需要使用手眼应用的 `work` Conda 环境。若当前终端没有 `DISPLAY`，设置为手眼窗口使用的 X11 转发显示。
+在 MobaXterm 的 X11 转发终端运行启动脚本。无参数时会显示菜单，选择 9 后脚本检查 D405 占用和已有 GUI，再逐项确认采图、真机执行和控制器地址，然后用手眼应用的 work Conda 环境串行执行四个阶段。按回车仍打开原手眼 GUI。
 
 ```bash
-export DISPLAY="${DISPLAY:-localhost:10.0}"
-/home/hw01/miniconda3/envs/work/bin/python scripts/run_algorithm_workflow.py --config d405_handeye/workflow_config.json all \
-  --confirm-capture RUN_REAL_CAPTURE \
-  --confirm-operator RUN_REAL_HARDWARE \
-  --confirm-controller CONTROLLER_ID_CONFIRMED
+bash /mnt/data/xwy/cleanBot/scripts/start_handeye_d405.sh
 ```
 
-这个命令会依次完成④、⑤、⑥和⑧。④每个点都会真实走位，⑧会在审核通过后执行 CANFD 轨迹。任一阶段失败会立即停止，不会跳过检查继续运动。三项确认需要在本次命令中全部提供，不能只靠配置文件授权。
+也可以直接指定 9 项：
 
+```bash
+bash /mnt/data/xwy/cleanBot/scripts/start_handeye_d405.sh 9
+```
+
+第 9 项会依次完成④、⑤、⑥和⑧。④每个点都会真实走位，⑧会在审核通过后执行 CANFD 轨迹。任一阶段失败会立即停止，不会跳过检查继续运动。
 单独调试时仍可逐阶段运行 `capture-stitch`、`register`、`solve` 和 `execute`。只想验证算法时运行 `register` 和 `solve`，这两步不会连接机械臂。
 
 只执行采图拼接阶段的命令是
