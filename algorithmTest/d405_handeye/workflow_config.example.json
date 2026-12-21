@@ -2,10 +2,10 @@
   "schema": "cleanbot.algorithm_workflow.v1",
   "comment": "Orin 静态路径示例。请按现场实际修改，不把密码写入此文件。",
   "positions_file": "/mnt/data/xwy/cleanBot/tools/handeye_realsense/d405_handeye/stitch_data/vis1.json",
-  "handeye_result": "/mnt/data/xwy/cleanBot/tools/handeye_realsense/d405_handeye/calib_data/gemini336l/result.json",
+  "handeye_result": "/mnt/data/xwy/cleanBot/tools/handeye_realsense/d405_handeye/calib_data/session_20261214_144918/result.json",
   "merged_cloud": "latest",
   "reference_mesh": "/mnt/data/xwy/cleanBot/tools/handeye_realsense/d405_handeye/stitch_data/baselink/812.ply",
-  "manual_alignment": "/mnt/data/xwy/cleanBot/tools/handeye_realsense/d405_handeye/stitch_data/trajectortEditor/manual_alignment.json",
+  "manual_alignment": "/mnt/data/xwy/cleanBot/tools/handeye_realsense/d405_handeye/stitch_data/baselink/manual_alignment.json",
   "registration_file": "/mnt/data/xwy/cleanBot/tools/handeye_realsense/d405_handeye/stitch_data/trajectortEditor/registration/registration.json",
   "registration_output": "/mnt/data/xwy/cleanBot/tools/handeye_realsense/d405_handeye/stitch_data/trajectortEditor/registration",
   "first_ik_report": "/mnt/data/xwy/cleanBot/tools/handeye_realsense/d405_handeye/stitch_data/trajectortEditor/registration/ik_runs/20261216_150417_a513536c/ik_report.json",
@@ -17,13 +17,13 @@
   "source_unit": "m",
   "reference_unit": "auto",
   "check_ground": true,
-  "tool_tcp_mm_deg": [0, 0, 373, 0, 0, 0],
+  "tool_tcp_mm_deg": [0, 0, 330, 0, 0, 0],
   "tool_geometry_mm": {
     "shaft_diameter": 20.0,
     "head_diameter": 50.0,
     "total_length": 373.0
   },
-  "base_installation_pose_mm_deg": [0, 0, 900, 0, 0, 0],
+  "base_installation_pose_mm_deg": [0, 0, 1000, 0, 0, 0],
   "ik_tolerance": {
     "position_mm": 2.0,
     "rotation_deg": 2.0
