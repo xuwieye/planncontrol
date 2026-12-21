@@ -1,6 +1,6 @@
 # Gemini 336L 四阶段流程
 
-入口脚本是 `scripts/run_algorithm_workflow.py`。它把现有模块串成四个可续跑阶段
+⑨流程页依序调用现有模块完成四个阶段
 
 1. `capture-stitch` 读取 `vis1.json`，使用 Gemini 336L 连接和 ④ `ScanSequence` 逐点停稳采图，再用 `F_i @ X` 保存整批 `stitched/merged.npz`。
 2. `register` 以拼接点云为源，以 `812.ply` 为三角 Mesh 参考，读取 `manual_alignment.json` 的 `T_reference_from_base`，走可见区域 Point-to-Mesh 配准并写入绑定摘要。
@@ -9,40 +9,11 @@
 
 ## 运行
 
-在 MobaXterm 的 X11 转发终端运行启动脚本。无参数时会显示菜单，选择 9 后脚本检查 D405 占用和已有 GUI，再逐项确认采图、真机执行和控制器地址，然后用手眼应用的 work Conda 环境串行执行四个阶段。按回车仍打开原手眼 GUI。
+打开手眼工具的⑨「流程串联」页。配置路径区读取 `d405_handeye/workflow_config.json`，可浏览和修改点位、Gemini 336L 手眼结果、Mesh、手动配准初值、首轮 IK 报告、限制点和模型目录。点击「从④⑤⑧页面读取当前选择」可同步当前 GUI 中选择的标定、已加载 Mesh、已启用且存在的手动初值、采图参数、工具参数、控制器连接、速度和 CANFD 频率。
 
-```bash
-bash /mnt/data/xwy/cleanBot/scripts/start_handeye_d405.sh
-```
+先在①连接机械臂，确认控制器处于允许采图和执行的状态。⑨页运行前需要输入三项本次确认。流程完成④、⑤和⑥审核后，使用⑧共享连接执行 CANFD。运行期间可在⑨页停止当前自动采图，⑧页保持禁用，顶部急停条仍可用。
 
-也可以直接指定 9 项：
-
-```bash
-bash /mnt/data/xwy/cleanBot/scripts/start_handeye_d405.sh 9
-```
-
-第 9 项会依次完成④、⑤、⑥和⑧。④每个点都会真实走位，⑧会在审核通过后执行 CANFD 轨迹。任一阶段失败会立即停止，不会跳过检查继续运动。
-单独调试时仍可逐阶段运行 `capture-stitch`、`register`、`solve` 和 `execute`。只想验证算法时运行 `register` 和 `solve`，这两步不会连接机械臂。
-
-只执行采图拼接阶段的命令是
-
-```bash
-/home/hw01/miniconda3/envs/work/bin/python scripts/run_algorithm_workflow.py --config d405_handeye/workflow_config.json capture-stitch \
-  --confirm-capture RUN_REAL_CAPTURE
-```
-
-`execute` 不接受配置文件里的 `allow_motion` 作为授权。每次执行都必须同时传入操作者授权和现场控制器身份核对字符串。
-
-如果要用带 `scan.json`、法兰位姿和手眼溯源的单帧点云，可以覆盖源文件
-
-```bash
-python3 scripts/run_algorithm_workflow.py --config d405_handeye/workflow_config.json register \
-  --source /mnt/data/.../samples/scan_003/cloud_00.npz
-```
-
-没有这些观测溯源的裸光轴点云会被⑤拒绝，避免把相机坐标误当成机器人 Base。
-
-`trajectory_geometry` 为空时，`solve` 会从首轮报告所在目录寻找报告绑定的名义轨迹副本。若首轮报告没有携带该副本，必须在配置中填写一个明确的法兰几何 JSON。`merged_cloud=latest` 会从 `positions_file` 所在目录下寻找最新的整批 `scan_*/stitched/merged.npz`。
+运行结束后，配置文件记录本次使用的④采图参数、⑧轨迹速度、CANFD 频率和现场工具参数。`trajectory_geometry` 为空时，⑥会从首轮报告所在目录寻找报告绑定的名义轨迹副本。`merged_cloud=latest` 由本次④刚生成的 `merged.npz` 直接传给⑤。
 
 ## 产物
 

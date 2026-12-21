@@ -573,7 +573,8 @@ def _capture_cli(config: WorkflowConfig, confirmed: bool, start_index: int = 1) 
 
 def run_all(config: WorkflowConfig, *, capture_confirmed: bool,
             operator_confirmed: bool, controller_identity_confirmed: bool,
-            start_index: int = 1, service=None) -> dict[str, Any]:
+            start_index: int = 1, service=None, capture_runner=None,
+            handeye=None, scan_sequence=None, on_stage=None) -> dict[str, Any]:
     """Run ④→⑤→⑥→⑧ in order, stopping immediately when a stage fails.
 
     All three one-run confirmations are required before stage ④ begins. The
@@ -583,18 +584,38 @@ def run_all(config: WorkflowConfig, *, capture_confirmed: bool,
     if not (capture_confirmed and operator_confirmed and controller_identity_confirmed):
         raise WorkflowError("all 需要采图授权、真机运动授权和控制器身份核对三项本次确认")
     stages = {}
-    stages["capture_stitch"] = _capture_cli(config, True, start_index)
+    if capture_runner is None:
+        if on_stage:
+            on_stage("④ 自动采图拼接", True)
+        stages["capture_stitch"] = _capture_cli(config, True, start_index)
+    else:
+        if handeye is None or scan_sequence is None:
+            raise WorkflowError("GUI 工作流缺少当前手眼结果或已确认采图序列")
+        if on_stage:
+            on_stage("④ 自动采图拼接", True)
+        stages["capture_stitch"] = capture_and_stitch(
+            config, runner=capture_runner, handeye=handeye, confirmed=True,
+            start_index=start_index, sequence=scan_sequence)
+    if on_stage:
+        on_stage("⑤ Mesh 可见区配准", False)
     print("④ 采图拼接完成", flush=True)
     stages["registration"] = register(config, source_path=stages["capture_stitch"]["merged_cloud"])
     print("⑤ Mesh 可见区配准完成", flush=True)
+    if on_stage:
+        on_stage("⑥ IK 与完整路径审核", False)
     stages["ik"] = solve(config, registration_path=stages["registration"]["registration"])
     print("⑥ IK 与完整路径审核完成", flush=True)
+    if on_stage:
+        on_stage("⑧ CANFD 执行", False)
     stages["execute"] = execute(config, program_path=stages["ik"]["program"], service=service,
                                  operator_confirmed=True,
                                  controller_identity_confirmed=True)
     print("⑧ CANFD 执行完成", flush=True)
     run = config.new_run("all")
-    return _summary("all", run, stages=stages, completed=True)
+    result = _summary("all", run, stages=stages, completed=True)
+    if on_stage:
+        on_stage("流程完成", False)
+    return result
 
 
 def main(argv=None) -> int:
