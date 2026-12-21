@@ -9,10 +9,11 @@
 
 ## 运行
 
-在 Orin 工程目录执行
+在 Orin 工程目录执行。先保存并正常关闭已打开的手眼窗口，避免两份 GUI 同时占用相机或机械臂。Orin 的 base Python 没有 PyQt5，需要使用手眼应用的 `work` Conda 环境。若当前终端没有 `DISPLAY`，设置为手眼窗口使用的 X11 转发显示。
 
 ```bash
-python3 scripts/run_algorithm_workflow.py --config d405_handeye/workflow_config.json all \
+export DISPLAY="${DISPLAY:-localhost:10.0}"
+/home/hw01/miniconda3/envs/work/bin/python scripts/run_algorithm_workflow.py --config d405_handeye/workflow_config.json all \
   --confirm-capture RUN_REAL_CAPTURE \
   --confirm-operator RUN_REAL_HARDWARE \
   --confirm-controller CONTROLLER_ID_CONFIRMED
@@ -25,7 +26,7 @@ python3 scripts/run_algorithm_workflow.py --config d405_handeye/workflow_config.
 只执行采图拼接阶段的命令是
 
 ```bash
-python3 scripts/run_algorithm_workflow.py --config d405_handeye/workflow_config.json capture-stitch \
+/home/hw01/miniconda3/envs/work/bin/python scripts/run_algorithm_workflow.py --config d405_handeye/workflow_config.json capture-stitch \
   --confirm-capture RUN_REAL_CAPTURE
 ```
 
