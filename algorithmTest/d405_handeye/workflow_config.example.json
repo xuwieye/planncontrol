@@ -5,7 +5,7 @@
   "handeye_result": "/mnt/data/xwy/cleanBot/tools/handeye_realsense/d405_handeye/calib_data/session_20261214_144918/result.json",
   "merged_cloud": "latest",
   "reference_mesh": "/mnt/data/xwy/cleanBot/tools/handeye_realsense/d405_handeye/stitch_data/baselink/812.ply",
-  "manual_alignment": "/mnt/data/xwy/cleanBot/tools/handeye_realsense/d405_handeye/stitch_data/trajectortEditor/manual_alignment.json",
+  "manual_alignment": "/mnt/data/xwy/cleanBot/tools/handeye_realsense/d405_handeye/stitch_data/baselink/manual_alignment.json",
   "registration_file": "/mnt/data/xwy/cleanBot/tools/handeye_realsense/d405_handeye/stitch_data/trajectortEditor/registration/registration.json",
   "registration_output": "/mnt/data/xwy/cleanBot/tools/handeye_realsense/d405_handeye/stitch_data/trajectortEditor/registration",
   "first_ik_report": "/mnt/data/xwy/cleanBot/tools/handeye_realsense/d405_handeye/stitch_data/trajectortEditor/registration/ik_runs/20261216_150417_a513536c/ik_report.json",
@@ -30,14 +30,14 @@
     "rotation_convention": "R_candidate=R_nominal@Rz(drz)@Ry(dry)@Rx(drx)",
     "point_counts": [171, 1, 185],
     "default": {
-      "xyz_min_mm": [-20.0, -20.0, -20.0],
-      "xyz_max_mm": [20.0, 20.0, 20.0],
-      "rpy_min_deg": [-30.0, -30.0, -180.0],
-      "rpy_max_deg": [30.0, 30.0, 180.0]
+      "xyz_min_mm": [0.0, 0.0, 0.0],
+      "xyz_max_mm": [0.0, 0.0, 0.0],
+      "rpy_min_deg": [0.0, 0.0, 0.0],
+      "rpy_max_deg": [0.0, 0.0, 0.0]
     },
     "point_default": {
-      "xyz_min_mm": [-20.0, -20.0, -20.0],
-      "xyz_max_mm": [20.0, 20.0, 20.0],
+      "xyz_min_mm": [0.0, 0.0, 0.0],
+      "xyz_max_mm": [0.0, 0.0, 0.0],
       "rpy_min_deg": [-30.0, -30.0, -180.0],
       "rpy_max_deg": [30.0, 30.0, 180.0]
     },
@@ -52,7 +52,7 @@
       "j1_max_deviation_deg": null,
       "weights": [4096.0, 1024.0, 256.0, 64.0, 16.0, 4.0, 1.0]
     },
-    "max_segment_step_deg": 15.0,
+    "max_segment_step_deg": 50.0,
     "check_ground": true,
     "point_cloud_mode": "automatic",
     "solve_mode": "continuous_local_guarded"
