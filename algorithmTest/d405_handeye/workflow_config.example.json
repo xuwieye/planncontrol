@@ -25,8 +25,37 @@
   },
   "base_installation_pose_mm_deg": [0, 0, 1000, 0, 0, 0],
   "ik_tolerance": {
-    "position_mm": 2.0,
-    "rotation_deg": 2.0
+    "schema": "cleanbot.ik_constraints.v1",
+    "position_reference": "tcp",
+    "rotation_convention": "R_candidate=R_nominal@Rz(drz)@Ry(dry)@Rx(drx)",
+    "point_counts": [171, 1, 185],
+    "default": {
+      "xyz_min_mm": [0.0, 0.0, 0.0],
+      "xyz_max_mm": [0.0, 0.0, 0.0],
+      "rpy_min_deg": [0.0, 0.0, 0.0],
+      "rpy_max_deg": [0.0, 0.0, 0.0]
+    },
+    "point_default": {
+      "xyz_min_mm": [0.0, 0.0, 0.0],
+      "xyz_max_mm": [0.0, 0.0, 0.0],
+      "rpy_min_deg": [-30.0, -30.0, -180.0],
+      "rpy_max_deg": [30.0, 30.0, 180.0]
+    },
+    "max_segment_step_deg_by_point": {}
+  },
+  "ik_search": {
+    "budget": null,
+    "multiple_seeds": false,
+    "joint_preference": {
+      "enabled": false,
+      "j1_anchor_weight": 16.0,
+      "j1_max_deviation_deg": null,
+      "weights": [4096.0, 1024.0, 256.0, 64.0, 16.0, 4.0, 1.0]
+    },
+    "max_segment_step_deg": 50.0,
+    "check_ground": true,
+    "point_cloud_mode": "automatic",
+    "solve_mode": "continuous_local_guarded"
   },
   "registration": {
     "use_global": false,

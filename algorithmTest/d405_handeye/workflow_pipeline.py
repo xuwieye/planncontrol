@@ -258,40 +258,92 @@ def _geometry_source(config: WorkflowConfig, report_path: Path) -> Path:
     raise WorkflowError("⑥缺少 trajectory_geometry。首轮报告未携带可复用的名义轨迹文件")
 
 
-def _tolerance_spec(doc, raw: Any) -> Optional[dict[str, Any]]:
+def _tolerance_spec(doc, raw: Any, *, base: Optional[dict[str, Any]] = None) -> Optional[dict[str, Any]]:
+    """Load a complete IK constraint spec without dropping point overrides."""
+    from calib.ik_constraints import geometry_key, spec_for, validate_spec, validate_tolerance
+
+    spec = copy.deepcopy(base) if base is not None else copy.deepcopy(spec_for(doc)[0])
+    counts = [len(segment.xyz) for segment in doc.segments]
     if raw in (None, ""):
-        return None
-    from calib.ik_constraints import spec_for, validate_tolerance
+        return spec if base is not None else None
     if isinstance(raw, str):
-        value = _load_json(_path(raw, name="ik_constraints"))
-        return value
-    spec, _ = spec_for(doc)
+        raw = _load_json(_path(raw, name="ik_constraints"))
     if not isinstance(raw, dict):
         raise WorkflowError("ik_tolerance 必须是对象或 ik_constraints JSON 路径")
+
+    # A full schema object is copied as-is, then rebound to the current geometry.
+    if raw.get("schema") == "cleanbot.ik_constraints.v1":
+        candidate = copy.deepcopy(raw)
+        candidate["point_counts"] = counts
+        candidate["nominal_geometry_sha256"] = geometry_key(doc)
+        if "point_default" in candidate and not candidate.get("points"):
+            point_default = validate_tolerance(candidate.pop("point_default"))
+            candidate["points"] = {
+                f"{sid}:{index}": copy.deepcopy(point_default)
+                for sid, count in enumerate(counts) for index in range(count)
+            }
+        return validate_spec(candidate, counts)
+
+    if "position_reference" in raw:
+        spec["position_reference"] = str(raw["position_reference"])
+    if "rotation_convention" in raw:
+        spec["rotation_convention"] = str(raw["rotation_convention"])
     if "default" in raw:
-        value = raw["default"]
+        spec["default"] = validate_tolerance(raw["default"])
     elif "position_mm" in raw or "rotation_deg" in raw:
-        p = float(raw.get("position_mm", 0.0)); r = float(raw.get("rotation_deg", 0.0))
-        value = {"xyz_min_mm": [-p] * 3, "xyz_max_mm": [p] * 3,
-                 "rpy_min_deg": [-r] * 3, "rpy_max_deg": [r] * 3}
-    else:
-        value = raw
-    spec["default"] = validate_tolerance(value)
-    spec["points"] = {}
-    return spec
+        p = float(raw.get("position_mm", 0.0))
+        r = float(raw.get("rotation_deg", 0.0))
+        spec["default"] = validate_tolerance({
+            "xyz_min_mm": [-p] * 3, "xyz_max_mm": [p] * 3,
+            "rpy_min_deg": [-r] * 3, "rpy_max_deg": [r] * 3,
+        })
+        # The scalar form intentionally replaces per-point values.
+        spec["points"] = {}
+    if "points" in raw:
+        spec["points"] = copy.deepcopy(raw["points"])
+    elif "point_default" in raw:
+        point_default = validate_tolerance(raw["point_default"])
+        spec["points"] = {
+            f"{sid}:{index}": copy.deepcopy(point_default)
+            for sid, count in enumerate(counts) for index in range(count)
+        }
+    if "max_segment_step_deg_by_point" in raw:
+        spec["max_segment_step_deg_by_point"] = copy.deepcopy(raw["max_segment_step_deg_by_point"])
+    spec["schema"] = "cleanbot.ik_constraints.v1"
+    spec["point_counts"] = counts
+    spec["nominal_geometry_sha256"] = geometry_key(doc)
+    return validate_spec(spec, counts)
 
 
 def _geometry_for_ik(config: WorkflowConfig, registration: dict[str, Any],
-                     report_path: Path, output: Path) -> Path:
+                     report_path: Path, output: Path,
+                     first_report: Optional[dict[str, Any]] = None) -> Path:
     from calib import trajectory_document as td
     from cleanbot_hardware.restriction_points import normalize_config
     source = _geometry_source(config, report_path)
     doc = td.load_geometry_document(source)
+    from calib.ik_constraints import geometry_key, spec_for, validate_spec
+    prior_spec, _ = spec_for(doc)
+    prior_seed_settings = copy.deepcopy(doc.metadata.get("ik_seed_settings"))
     reference_path = config.file("reference_mesh")
     try:
         doc = td.rebase_registration(doc, registration, reference_path=str(reference_path))
     except Exception as exc:
         raise WorkflowError(f"⑥无法将轨迹绑定到本次⑤配准：{exc}") from exc
+    # rebase_registration intentionally invalidates derived metadata. Restore
+    # the authored per-point constraints and seed search policy on the new key.
+    if prior_spec is not None:
+        counts = [len(segment.xyz) for segment in doc.segments]
+        prior_spec["point_counts"] = counts
+        prior_spec["nominal_geometry_sha256"] = geometry_key(doc)
+        try:
+            prior_spec = validate_spec(prior_spec, counts)
+        except (TypeError, ValueError):
+            prior_spec = None
+        if prior_spec is not None:
+            doc.metadata["ik_constraints"] = copy.deepcopy(prior_spec)
+    if prior_seed_settings is not None:
+        doc.metadata["ik_seed_settings"] = prior_seed_settings
     template = doc.metadata.setdefault("geometry_template", {})
     settings = template.setdefault("settings", {})
     if config.get("tool_tcp_mm_deg") is not None:
@@ -308,7 +360,11 @@ def _geometry_for_ik(config: WorkflowConfig, registration: dict[str, Any],
         restriction = _load_json(restriction_path)
         template["restriction_config"] = normalize_config(restriction)
         doc.metadata["restriction_config"] = copy.deepcopy(template["restriction_config"])
-    tolerance = _tolerance_spec(doc, config.get("ik_tolerance"))
+    report_constraints = (first_report or {}).get("constraints")
+    configured_tolerance = config.get("ik_tolerance")
+    tolerance_raw = configured_tolerance if configured_tolerance not in (None, "") else report_constraints
+    tolerance = _tolerance_spec(doc, tolerance_raw,
+                                base=doc.metadata.get("ik_constraints"))
     if tolerance is not None:
         template["ik_constraints"] = tolerance
         doc.metadata["ik_constraints"] = copy.deepcopy(tolerance)
@@ -334,7 +390,8 @@ def solve(config: WorkflowConfig, *, registration_path: str | os.PathLike[str] |
     registration = rd.load_registration(registration_file, inputs, require_input_binding=True)
     registration.update(source_path=str(source), reference_path=str(reference))
     output = config.new_run("ik")
-    geometry = _geometry_for_ik(config, registration, first_report, output)
+    first = _load_json(first_report)
+    geometry = _geometry_for_ik(config, registration, first_report, output, first_report=first)
     from cleanbot_hardware import board_settings
     model_root = config.directory("model_root")
     settings = board_settings.load(model_root / "operator_settings.json")
@@ -343,7 +400,6 @@ def solve(config: WorkflowConfig, *, registration_path: str | os.PathLike[str] |
                if config.get(key) is not None}
     settings.update(updates)
     settings = board_settings.validate(settings)
-    first = _load_json(first_report)
     seed = first.get("seed_joint_deg")
     if not isinstance(seed, list) and isinstance(first.get("rows"), list) and first["rows"]:
         seed = first["rows"][0].get("joint_deg")
@@ -352,10 +408,23 @@ def solve(config: WorkflowConfig, *, registration_path: str | os.PathLike[str] |
     from calib.geometry_ik_audit import audit_geometry
     from cleanbot_hardware.editor_program import CONTINUOUS_IK_MODE, export
     point_report = output / "ik_point_warm_start.json"
-    base_options = {"solve_mode": CONTINUOUS_IK_MODE, "point_only": True,
-                    "check_ground": bool(config.get("check_ground", True)),
-                    "point_cloud_mode": str(config.get("point_cloud_mode", "automatic")),
-                    "seed_source": "workflow_first_report"}
+    report_search = dict(first.get("search_options") or {})
+    configured_search = dict(config.get("ik_search") or {})
+    search = {key: value for key, value in report_search.items()
+              if key in ("budget", "multiple_seeds", "joint_preference",
+                         "max_segment_step_deg", "check_ground", "point_cloud_mode")}
+    search.update({key: value for key, value in configured_search.items()
+                   if key in ("budget", "multiple_seeds", "joint_preference",
+                              "max_segment_step_deg", "check_ground", "point_cloud_mode")})
+    search["solve_mode"] = str(configured_search.get("solve_mode", CONTINUOUS_IK_MODE))
+    search["check_ground"] = bool(config.get("check_ground", search.get("check_ground", True)))
+    search["point_cloud_mode"] = str(config.get("point_cloud_mode", search.get("point_cloud_mode", "automatic")))
+    search["max_segment_step_deg"] = float(search.get("max_segment_step_deg", 50.0))
+    from calib import trajectory_document as td
+    geometry_doc = td.load_geometry_document(geometry)
+    geometry_doc.metadata["ik_seed_settings"] = copy.deepcopy(search)
+    td.save_geometry(geometry_doc, geometry)
+    base_options = dict(search, point_only=True, seed_source="workflow_first_report")
     point = audit_geometry(geometry, model_root, settings, seed, point_report,
                            options=base_options, registration_seed_report=first_report)
     if point.get("failures") or point.get("point_checked_points") != point.get("points"):
