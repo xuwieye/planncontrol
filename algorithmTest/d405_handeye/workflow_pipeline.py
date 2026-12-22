@@ -419,7 +419,7 @@ def solve(config: WorkflowConfig, *, registration_path: str | os.PathLike[str] |
     search["solve_mode"] = str(configured_search.get("solve_mode", CONTINUOUS_IK_MODE))
     search["check_ground"] = bool(config.get("check_ground", search.get("check_ground", True)))
     search["point_cloud_mode"] = str(config.get("point_cloud_mode", search.get("point_cloud_mode", "automatic")))
-    search["max_segment_step_deg"] = float(search.get("max_segment_step_deg", 50.0))
+    search["max_segment_step_deg"] = float(search.get("max_segment_step_deg", 15.0))
     from calib import trajectory_document as td
     geometry_doc = td.load_geometry_document(geometry)
     geometry_doc.metadata["ik_seed_settings"] = copy.deepcopy(search)

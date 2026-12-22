@@ -27,6 +27,7 @@ from trajectory_editor.core import atomic_write
 
 PATH_FIELDS = (
     ("positions_file", "④ 采图点位"),
+    ("merged_cloud", "④ 拼接点云"),
     ("handeye_result", "Gemini 336L 手眼标定"),
     ("reference_mesh", "⑤ 基准 Mesh"),
     ("manual_alignment", "⑤ 手动配准初值"),
@@ -37,12 +38,13 @@ PATH_FIELDS = (
     ("restriction_points", "⑥ 环境限制点"),
     ("model_root", "机器人模型目录"),
     ("ik_output", "⑥ IK 输出目录"),
+    ("program", "⑧ 待执行程序"),
     ("output_root", "流程输出目录"),
 )
 
 
 class WorkflowPanel(QWidget):
-    run_requested = pyqtSignal(dict)
+    run_requested = pyqtSignal(str, dict)
     sync_requested = pyqtSignal()
     capture_stop_requested = pyqtSignal()
 
@@ -113,12 +115,19 @@ class WorkflowPanel(QWidget):
         layout.addWidget(motion_group)
 
         controls = QHBoxLayout()
-        self.run_button = QPushButton("执行 ④→⑤→⑥→⑧")
+        self.capture_button = QPushButton("单独执行④")
+        self.register_button = QPushButton("单独执行⑤")
+        self.solve_button = QPushButton("单独执行⑥")
+        self.execute_button = QPushButton("单独执行⑧")
+        self.run_button = QPushButton("执行全部 ④→⑤→⑥→⑧")
         self.run_button.setObjectName("btn_primary")
         self.stop_capture_button = QPushButton("停止当前采图")
         self.stop_capture_button.setEnabled(False)
         self.status = QLabel("未运行")
         self.status.setWordWrap(True)
+        for button in (self.capture_button, self.register_button, self.solve_button,
+                       self.execute_button):
+            controls.addWidget(button)
         controls.addWidget(self.run_button)
         controls.addWidget(self.stop_capture_button)
         controls.addWidget(self.status, 1)
@@ -133,7 +142,11 @@ class WorkflowPanel(QWidget):
         self.load_button.clicked.connect(self.load_config)
         self.save_button.clicked.connect(self.save_config)
         self.sync_button.clicked.connect(self.sync_requested.emit)
-        self.run_button.clicked.connect(self.request_run)
+        self.capture_button.clicked.connect(lambda: self.request_run("capture-stitch"))
+        self.register_button.clicked.connect(lambda: self.request_run("register"))
+        self.solve_button.clicked.connect(lambda: self.request_run("solve"))
+        self.execute_button.clicked.connect(lambda: self.request_run("execute"))
+        self.run_button.clicked.connect(lambda: self.request_run("all"))
         self.stop_capture_button.clicked.connect(self.capture_stop_requested.emit)
         self.load_config()
 
@@ -205,11 +218,11 @@ class WorkflowPanel(QWidget):
         if "robot_ip" in values:
             self.status.setText(f"已读取当前页面配置，机械臂 {values['robot_ip']}:{values.get('robot_port', 8080)}")
 
-    def request_run(self):
+    def request_run(self, stage="all"):
         if not self.save_config():
             return
         self.output.clear()
-        self.run_requested.emit({
+        self.run_requested.emit(str(stage), {
             "config_path": str(Path(self.config_path.text().strip()).expanduser().resolve()),
         })
 
@@ -235,7 +248,9 @@ class WorkflowPanel(QWidget):
     def set_running(self, running):
         self._busy = bool(running)
         for control in (self.config_path, self.browse_config, self.load_button,
-                        self.save_button, self.sync_button, self.run_button,
+                        self.save_button, self.sync_button, self.capture_button,
+                        self.register_button, self.solve_button, self.execute_button,
+                        self.run_button,
                         self.robot_ip, self.robot_port, self.speed_percent, self.frequency_hz,
                         *self.path_edits.values()):
             control.setEnabled(not self._busy)
@@ -250,9 +265,14 @@ class WorkflowPanel(QWidget):
         if text:
             self.output.appendPlainText(str(text))
 
-    def finished(self, result):
+    def finished(self, result, stage="all"):
         self.set_running(False)
-        self.set_stage("流程完成")
+        labels = {"all": "④→⑤→⑥→⑧ 全流程完成",
+                  "capture-stitch": "④采图拼接完成",
+                  "register": "⑤配准完成",
+                  "solve": "⑥逆解与路径审核完成",
+                  "execute": "⑧ CANFD 执行完成"}
+        self.set_stage(labels.get(str(stage), f"{stage} 完成"))
         self.append_output(json.dumps(result, ensure_ascii=False, indent=2))
 
     def failed(self, message):

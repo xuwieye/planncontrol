@@ -17,7 +17,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from workflow_pipeline import (WorkflowConfig, WorkflowError, _merged_cloud_from_config,
-                               execute, run_all)
+                               _program_from_config, execute, run_all)
 
 
 def _config(tmp_path: Path, **updates):
@@ -104,6 +104,21 @@ class WorkflowPipelineTests(unittest.TestCase):
     os.utime(old, (time.time() - 10, time.time() - 10))
     cfg = _config(tmp_path, merged_cloud="latest")
     self.assertEqual(_merged_cloud_from_config(cfg), new.resolve())
+
+  def test_program_falls_back_to_latest_saved_export_when_path_is_empty(self):
+    tmp_path = self.tmp_path
+    output = tmp_path / "ik_output"
+    older = output / "execution_001" / "joint_program.json"
+    newer = output / "execution_002" / "joint_program.json"
+    older.parent.mkdir(parents=True)
+    newer.parent.mkdir(parents=True)
+    older.write_text("{}", encoding="utf-8")
+    newer.write_text("{}", encoding="utf-8")
+    import os, time
+    old_time = time.time() - 10
+    os.utime(older, (old_time, old_time))
+    cfg = _config(tmp_path, ik_output=str(output), program="")
+    self.assertEqual(_program_from_config(cfg), newer.resolve())
 
   def test_all_runs_four_stages_in_order_with_one_call(self):
     cfg = _config(self.tmp_path)

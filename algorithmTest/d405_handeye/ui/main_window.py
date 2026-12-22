@@ -644,7 +644,7 @@ class MainWindow(QMainWindow):
         self.workflow_panel.set_values_from_pages(values)
         self.workflow_panel.save_config()
 
-    def _start_workflow(self, request: dict) -> None:
+    def _start_workflow(self, stage: str, request: dict) -> None:
         if self._workflow_busy or self._workflow_pending is not None:
             self.workflow_panel.failed("⑨流程已经在运行")
             return
@@ -664,20 +664,45 @@ class MainWindow(QMainWindow):
 
         try:
             workflow_config = WorkflowConfig.load(request["config_path"])
-            workflow_config.values["capture"] = self.stitch_panel.settings()
+            if stage in ("all", "capture-stitch"):
+                workflow_config.values["capture"] = self.stitch_panel.settings()
             from trajectory_editor.core import atomic_write
             atomic_write(request["config_path"], json.dumps(
                 workflow_config.values, ensure_ascii=False, indent=2) + "\n")
-            for key in ("positions_file", "handeye_result", "reference_mesh",
-                        "manual_alignment", "first_ik_report", "restriction_points"):
+            required = {
+                "all": ("positions_file", "handeye_result", "reference_mesh", "manual_alignment",
+                        "first_ik_report", "restriction_points"),
+                "capture-stitch": ("positions_file", "handeye_result"),
+                "register": ("reference_mesh", "manual_alignment"),
+                "solve": ("first_ik_report", "restriction_points", "registration_file", "reference_mesh"),
+                "execute": (),
+            }
+            if stage not in required:
+                raise ValueError(f"未知流程阶段：{stage}")
+            for key in required[stage]:
                 workflow_config.file(key)
-            workflow_config.directory("model_root")
-            target_ip = str(workflow_config.get("robot_ip", "")).strip()
-            target_port = int(workflow_config.get("robot_port", 8080))
-            if not target_ip or not 1 <= target_port <= 65535:
-                raise ValueError("⑨配置中的机械臂 IP 或端口无效")
+            if stage in ("all", "solve"):
+                workflow_config.directory("model_root")
+            if stage in ("register", "solve"):
+                from workflow_pipeline import _merged_cloud_from_config
+                _merged_cloud_from_config(workflow_config)
+            if stage == "execute":
+                from workflow_pipeline import _program_from_config
+                _program_from_config(workflow_config)
+            if stage in ("all", "capture-stitch", "execute"):
+                target_ip = str(workflow_config.get("robot_ip", "")).strip()
+                target_port = int(workflow_config.get("robot_port", 8080))
+                if not target_ip or not 1 <= target_port <= 65535:
+                    raise ValueError("⑨配置中的机械臂 IP 或端口无效")
         except Exception as error:
             self.workflow_panel.failed(str(error))
+            return
+
+        request = dict(request, stage=stage)
+        needs_controller = stage in ("all", "capture-stitch", "execute")
+        if not needs_controller:
+            self._workflow_pending = request
+            self._begin_workflow_run()
             return
 
         if self.client.connected:
@@ -700,28 +725,35 @@ class MainWindow(QMainWindow):
         if request is None:
             return
         self._workflow_pending = None
-        from calib.cloud import load_handeye
-        from calib.stitch import StitchSettings
-        from calib.stitch_positions import ScanSequence
         from calib.workflow_worker import WorkflowWorker
-        from ui.panels.stitch_positions import read_position_file
         from workflow_pipeline import WorkflowConfig
 
+        runner = None
+        handeye = None
+        sequence = None
+        camera_released = None
+        stage = request["stage"]
         try:
             workflow_config = WorkflowConfig.load(request["config_path"])
-            positions, _names, speed = read_position_file(workflow_config.file("positions_file"))
-            handeye = load_handeye(workflow_config.file("handeye_result"))
-            settings = StitchSettings.from_params(workflow_config.get("capture", {}))
-            self._do_stitch_new_session({})
-            runner = self._stitch_runner_for(settings)
-            sequence = ScanSequence(runner, positions, speed, True, start_index=1)
-            self._pause_previews()
-            from threading import Event
-            camera_released = Event()
-            self.camera_worker.submit("scan_release", camera_released.set)
+            if stage in ("all", "capture-stitch"):
+                from calib.cloud import load_handeye
+                from calib.stitch import StitchSettings
+                from calib.stitch_positions import ScanSequence
+                from ui.panels.stitch_positions import read_position_file
+
+                positions, _names, speed = read_position_file(workflow_config.file("positions_file"))
+                handeye = load_handeye(workflow_config.file("handeye_result"))
+                settings = StitchSettings.from_params(workflow_config.get("capture", {}))
+                self._do_stitch_new_session({})
+                runner = self._stitch_runner_for(settings)
+                sequence = ScanSequence(runner, positions, speed, True, start_index=1)
+                self._pause_previews()
+                from threading import Event
+                camera_released = Event()
+                self.camera_worker.submit("scan_release", camera_released.set)
             worker = WorkflowWorker(
-                request["config_path"], runner, handeye, sequence,
-                self.trajectory_panel.service,
+                request["config_path"], stage=stage, runner=runner, handeye=handeye,
+                sequence=sequence, service=self.trajectory_panel.service,
                 camera_released=camera_released, live_stream=self._live_stream, parent=self)
         except Exception as error:
             self._workflow_pending = None
@@ -733,7 +765,10 @@ class MainWindow(QMainWindow):
         self._workflow_sequence = sequence
         self._workflow_worker = worker
         self.workflow_panel.set_running(True)
-        self.workflow_panel.set_stage("准备④自动采图拼接…", capture=True)
+        stage_label = {"all": "④→⑤→⑥→⑧", "capture-stitch": "④ 自动采图拼接",
+                       "register": "⑤ Mesh 可见区配准", "solve": "⑥ IK 与完整路径审核",
+                       "execute": "⑧ CANFD 执行"}[stage]
+        self.workflow_panel.set_stage(f"准备{stage_label}…", capture=stage in ("all", "capture-stitch"))
         self._sync_trajectory_ownership()
         worker.stage.connect(self._on_workflow_stage)
         worker.log.connect(self._on_workflow_log)
@@ -760,8 +795,14 @@ class MainWindow(QMainWindow):
         self.workflow_panel.append_output(f"[{level}] {message}")
         self.log(level, f"⑨ {message}")
 
-    def _on_workflow_completed(self, result) -> None:
-        self.workflow_panel.finished(result)
+    def _on_workflow_completed(self, payload) -> None:
+        stage = "all"
+        result = payload
+        if isinstance(payload, dict) and "stage" in payload and "result" in payload:
+            stage = str(payload["stage"])
+            result = payload["result"]
+        self.workflow_panel.load_config()
+        self.workflow_panel.finished(result, stage=stage)
 
     def _on_workflow_failed(self, message: str) -> None:
         self.workflow_panel.failed(message)
